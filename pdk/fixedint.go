@@ -8,6 +8,7 @@ import (
 	aloc "github.com/vedadiyan/protolizer/memory"
 )
 
+// Fixed32Encode encodes an integer with 4 bytes.
 func Fixed32Encode(value int32) *bytes.Buffer {
 	memory := aloc.Alloc(4)
 	buf := memory.AvailableBuffer()[:4]
@@ -16,6 +17,7 @@ func Fixed32Encode(value int32) *bytes.Buffer {
 	return memory
 }
 
+// Fixed32InlineEncode appends an integer with 4 bytes.
 func Fixed32InlineEncode(value int32, buffer *bytes.Buffer) {
 	buffer.Grow(4)
 	buf := buffer.AvailableBuffer()[:4]
@@ -23,6 +25,7 @@ func Fixed32InlineEncode(value int32, buffer *bytes.Buffer) {
 	buffer.Write(buf)
 }
 
+// Fixed64Encode encodes an integer with 8 bytes.
 func Fixed64Encode(value int64) *bytes.Buffer {
 	memory := aloc.Alloc(8)
 	buf := memory.AvailableBuffer()[:8]
@@ -31,6 +34,7 @@ func Fixed64Encode(value int64) *bytes.Buffer {
 	return memory
 }
 
+// Fixed64InlineEncode appends an integer with 8 bytes.
 func Fixed64InlineEncode(value int64, buffer *bytes.Buffer) {
 	buffer.Grow(8)
 	buf := buffer.AvailableBuffer()[:8]
@@ -38,6 +42,7 @@ func Fixed64InlineEncode(value int64, buffer *bytes.Buffer) {
 	buffer.Write(buf)
 }
 
+// Fixed32Decode reads an integer with 4 bytes.
 func Fixed32Decode(data *bytes.Buffer) (int32, error) {
 	if data.Len() < 4 {
 		return 0, fmt.Errorf("insufficient bytes for fixed32")
@@ -46,6 +51,7 @@ func Fixed32Decode(data *bytes.Buffer) (int32, error) {
 	return int32(value), nil
 }
 
+// Fixed64Decode reads an integer with 8 bytes.
 func Fixed64Decode(data *bytes.Buffer) (int64, error) {
 	if data.Len() < 8 {
 		return 0, fmt.Errorf("insufficient bytes for fixed64")

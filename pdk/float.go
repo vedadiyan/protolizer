@@ -9,6 +9,7 @@ import (
 	aloc "github.com/vedadiyan/protolizer/memory"
 )
 
+// Float32Encode encodes a floating-point number with 4 bytes.
 func Float32Encode(value float32) *bytes.Buffer {
 	memory := aloc.Alloc(4)
 	buf := memory.AvailableBuffer()[:4]
@@ -18,6 +19,7 @@ func Float32Encode(value float32) *bytes.Buffer {
 	return memory
 }
 
+// Float32InlineEncode appends a floating-point number with 4 bytes.
 func Float32InlineEncode(value float32, buffer *bytes.Buffer) {
 	buffer.Grow(4)
 	buf := buffer.AvailableBuffer()[:4]
@@ -26,6 +28,7 @@ func Float32InlineEncode(value float32, buffer *bytes.Buffer) {
 	buffer.Write(buf)
 }
 
+// Float64Encode encodes a floating-point number with 8 bytes.
 func Float64Encode(value float64) *bytes.Buffer {
 	memory := aloc.Alloc(8)
 	buf := memory.AvailableBuffer()[:8]
@@ -35,6 +38,7 @@ func Float64Encode(value float64) *bytes.Buffer {
 	return memory
 }
 
+// Float64InlineEncode appends a floating-point number with 8 bytes.
 func Float64InlineEncode(value float64, buffer *bytes.Buffer) {
 	buffer.Grow(8)
 	buf := buffer.AvailableBuffer()[:8]
@@ -43,6 +47,7 @@ func Float64InlineEncode(value float64, buffer *bytes.Buffer) {
 	buffer.Write(buf)
 }
 
+// Float32Decode reads a floating-point number with 4 bytes.
 func Float32Decode(data *bytes.Buffer) (float32, error) {
 	if data.Len() < 4 {
 		return 0, fmt.Errorf("insufficient bytes for float32")
@@ -52,6 +57,7 @@ func Float32Decode(data *bytes.Buffer) (float32, error) {
 	return value, nil
 }
 
+// Float64Decode reads a floating-point number with 8 bytes.
 func Float64Decode(data *bytes.Buffer) (float64, error) {
 	if data.Len() < 8 {
 		return 0, fmt.Errorf("insufficient bytes for float64")
