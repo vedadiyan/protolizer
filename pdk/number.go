@@ -4,6 +4,9 @@ import (
 	"bytes"
 )
 
+// SignedNumberInlineEncoder appends a signed integer in the form given by its
+// wire type. Negative numbers need 10 bytes as a varint; use WireTypeZigzag for
+// fields that are often negative.
 func SignedNumberInlineEncoder(v int64, w WireType, buffer *bytes.Buffer) {
 	switch w {
 	case WireTypeI32:
@@ -14,13 +17,19 @@ func SignedNumberInlineEncoder(v int64, w WireType, buffer *bytes.Buffer) {
 		{
 			Fixed64InlineEncode(v, buffer)
 		}
-	default:
+	case WireTypeZigzag:
 		{
 			ZigzagInlineEncode(v, buffer)
+		}
+	default:
+		{
+			UvarintInlineEncode(uint64(v), buffer)
 		}
 	}
 }
 
+// UnsignedNumberDecoder reads an unsigned integer in the form given by its wire
+// type.
 func UnsignedNumberDecoder(w WireType, bytes *bytes.Buffer) (uint64, error) {
 	switch w {
 	case WireTypeI32:
@@ -42,6 +51,7 @@ func UnsignedNumberDecoder(w WireType, bytes *bytes.Buffer) (uint64, error) {
 	}
 }
 
+// SignedNumberDecoder reads a signed integer in the form given by its wire type.
 func SignedNumberDecoder(w WireType, bytes *bytes.Buffer) (int64, error) {
 	switch w {
 	case WireTypeI32:
@@ -56,13 +66,19 @@ func SignedNumberDecoder(w WireType, bytes *bytes.Buffer) (int64, error) {
 		{
 			return Fixed64Decode(bytes)
 		}
-	default:
+	case WireTypeZigzag:
 		{
 			return ZigzagDecode(bytes)
+		}
+	default:
+		{
+			return VarintDecode(bytes)
 		}
 	}
 }
 
+// UnsignedNumberInlineEncoder appends an unsigned integer in the form given by
+// its wire type.
 func UnsignedNumberInlineEncoder(v uint64, w WireType, buffer *bytes.Buffer) {
 	switch w {
 	case WireTypeI32:

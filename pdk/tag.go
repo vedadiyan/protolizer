@@ -6,6 +6,8 @@ import (
 	"io"
 )
 
+// TagEncode encodes a tag, which consists of a field number and a wire type. It
+// returns an error if one of them is invalid.
 func TagEncode(fieldNumber int32, wireType WireType) (*bytes.Buffer, error) {
 	if fieldNumber < 1 {
 		return nil, fmt.Errorf("field number must be positive")
@@ -18,6 +20,8 @@ func TagEncode(fieldNumber int32, wireType WireType) (*bytes.Buffer, error) {
 	return UvarintEncode(uint64(tag)), nil
 }
 
+// TagInlineEncode appends a tag. It returns an error if the field number or the
+// wire type is invalid.
 func TagInlineEncode(fieldNumber int32, wireType WireType, buffer *bytes.Buffer) error {
 	if fieldNumber < 1 {
 		return fmt.Errorf("field number must be positive")
@@ -31,6 +35,7 @@ func TagInlineEncode(fieldNumber int32, wireType WireType, buffer *bytes.Buffer)
 	return nil
 }
 
+// TagDecode reads a tag and returns its field number and wire type.
 func TagDecode(data *bytes.Buffer) (int32, WireType, error) {
 	tag, err := UvarintDecode(data)
 	if err != nil {
@@ -47,6 +52,9 @@ func TagDecode(data *bytes.Buffer) (int32, WireType, error) {
 	return fieldNumber, wireType, nil
 }
 
+// TagPeek returns the field number and wire type of the next tag without
+// reading it. The returned function removes the tag from the buffer. The error
+// is io.EOF if the buffer is empty.
 func TagPeek(data *bytes.Buffer) (int32, WireType, func(), error) {
 	if data.Len() == 0 {
 		return 0, 0, nil, io.EOF

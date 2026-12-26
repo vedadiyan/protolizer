@@ -82,12 +82,8 @@ func TestDynamicRegister(t *testing.T) {
 	for _, typ := range types {
 		name := metadata.TypeName(typ)
 
-		if _, ok := d._builtEncoders[name]; !ok {
-			t.Fatalf("encoder for %s was not registered", name)
-		}
-
-		if _, ok := d._builtDecoders[name]; !ok {
-			t.Fatalf("decoder for %s was not registered", name)
+		if _, ok := (*d.types.Load())[typ]; !ok {
+			t.Fatalf("%s was not registered", name)
 		}
 	}
 }
@@ -529,8 +525,8 @@ func TestDynamicUnknownField(t *testing.T) {
 	data.Write(value.Bytes())
 
 	var out dynamicTestSimplePerson
-	if err := d.Unmarshal(data.Bytes(), &out); err == nil {
-		t.Fatal("expected error for unknown field")
+	if err := d.Unmarshal(data.Bytes(), &out); err != nil {
+		t.Fatalf("unknown field was not skipped: %v", err)
 	}
 }
 

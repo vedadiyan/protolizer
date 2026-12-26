@@ -101,6 +101,62 @@ func TestSignedNumberInlineEncoderDefault(t *testing.T) {
 		{
 			name:  "one",
 			value: 1,
+			want:  []byte{0x01},
+		},
+		{
+			name:  "negative one",
+			value: -1,
+			want:  []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01},
+		},
+		{
+			name:  "positive 123",
+			value: 123,
+			want:  []byte{0x7b},
+		},
+		{
+			name:  "negative 123",
+			value: -123,
+			want:  []byte{0x85, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01},
+		},
+		{
+			name:  "max int64",
+			value: 9223372036854775807,
+			want:  []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},
+		},
+		{
+			name:  "min int64",
+			value: -9223372036854775808,
+			want:  []byte{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buffer bytes.Buffer
+
+			SignedNumberInlineEncoder(tt.value, WireTypeVarint, &buffer)
+
+			if !bytes.Equal(buffer.Bytes(), tt.want) {
+				t.Fatalf("got %x, want %x", buffer.Bytes(), tt.want)
+			}
+		})
+	}
+}
+
+func TestSignedNumberInlineEncoderZigzag(t *testing.T) {
+	tests := []struct {
+		name  string
+		value int64
+		want  []byte
+	}{
+		{
+			name:  "zero",
+			value: 0,
+			want:  []byte{0x00},
+		},
+		{
+			name:  "one",
+			value: 1,
 			want:  []byte{0x02},
 		},
 		{
@@ -134,7 +190,7 @@ func TestSignedNumberInlineEncoderDefault(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var buffer bytes.Buffer
 
-			SignedNumberInlineEncoder(tt.value, WireTypeVarint, &buffer)
+			SignedNumberInlineEncoder(tt.value, WireTypeZigzag, &buffer)
 
 			if !bytes.Equal(buffer.Bytes(), tt.want) {
 				t.Fatalf("got %x, want %x", buffer.Bytes(), tt.want)
@@ -455,14 +511,14 @@ func TestSignedNumberDecoder(t *testing.T) {
 			want:  0,
 		},
 		{
-			name:  "varint positive",
-			wire:  WireTypeVarint,
+			name:  "zigzag positive",
+			wire:  WireTypeZigzag,
 			input: []byte{0xf6, 0x01},
 			want:  123,
 		},
 		{
-			name:  "varint negative",
-			wire:  WireTypeVarint,
+			name:  "zigzag negative",
+			wire:  WireTypeZigzag,
 			input: []byte{0xf5, 0x01},
 			want:  -123,
 		},

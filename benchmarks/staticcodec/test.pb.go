@@ -10,7 +10,7 @@ package staticcodec
 import (
 	"bytes"
 	"fmt"
-	"io"
+	"slices"
 
 	"github.com/vedadiyan/protolizer"
 	"github.com/vedadiyan/protolizer/memory"
@@ -25,7 +25,6 @@ type SimplePerson struct {
 }
 
 func (x *SimplePerson) Init() {
-
 }
 
 func (x *SimplePerson) Type() metadata.Type {
@@ -141,7 +140,6 @@ type ComplexMessage struct {
 }
 
 func (x *ComplexMessage) Init() {
-
 }
 
 func (x *ComplexMessage) Type() metadata.Type {
@@ -183,11 +181,11 @@ func (x *ComplexMessage) Encode(field *metadata.Field, buffer *bytes.Buffer) err
 	case 6:
 		{
 
-			for i, x := range x.Tags {
+			for i, value := range x.Tags {
 				if i != 0 {
 					buffer.Write(field.Tag)
 				}
-				pdk.StringInlineEncode(x, buffer)
+				pdk.StringInlineEncode(value, buffer)
 			}
 			return nil
 		}
@@ -195,36 +193,32 @@ func (x *ComplexMessage) Encode(field *metadata.Field, buffer *bytes.Buffer) err
 		{
 
 			innerBuffer := memory.Alloc(0)
-			defer memory.Dealloc(innerBuffer)
 			for _, value := range x.Numbers {
 				pdk.SignedNumberInlineEncoder(int64(value), field.Tags.Protobuf.WireType, innerBuffer)
 			}
-			bytes := pdk.BufferEncode(innerBuffer)
-			bytes.WriteTo(buffer)
-			memory.Dealloc(bytes)
+			pdk.BufferInlineEncode(innerBuffer, buffer)
+			memory.Dealloc(innerBuffer)
 			return nil
 		}
 	case 8:
 		{
 
+			innerBuffer := memory.Alloc(0)
+			defer memory.Dealloc(innerBuffer)
 			i := 0
 			for key, value := range x.Metadata {
 				if i != 0 {
 					buffer.Write(field.Tag)
 				}
 				i++
-				innerBuffer := memory.Alloc(0)
 				innerBuffer.Write(field.KeyTag)
 
 				pdk.StringInlineEncode(key, innerBuffer)
 				innerBuffer.Write(field.ValueTag)
 
 				pdk.StringInlineEncode(value, innerBuffer)
-
-				bytes := pdk.BufferEncode(innerBuffer)
-				bytes.WriteTo(buffer)
-				memory.Dealloc(innerBuffer)
-				memory.Dealloc(bytes)
+				pdk.BufferInlineEncode(innerBuffer, buffer)
+				innerBuffer.Reset()
 			}
 			return nil
 		}
@@ -298,42 +292,36 @@ func (x *ComplexMessage) Decode(field *metadata.Field, buffer *bytes.Buffer) err
 	case 6:
 		{
 
-			i := 0
+			x.Tags = slices.Grow(x.Tags, pdk.CountEntries(field.Tag, buffer.Bytes()))
 			for {
-				if i != 0 {
-					i, _, read, err := pdk.TagPeek(buffer)
-					if err != nil {
-						if err == io.EOF {
-							return nil
-						}
-						return err
-					}
-					if i != int32(field.Tags.Protobuf.FieldNum) {
-						break
-					}
-					read()
-				}
-				i++
 				value, err := pdk.StringDecode(buffer)
 				if err != nil {
+					return err
+				}
+				x.Tags = append(x.Tags, value)
+				if !bytes.HasPrefix(buffer.Bytes(), field.Tag) {
 					return nil
 				}
-				x.Tags = append(x.Tags, string(value))
+				buffer.Next(len(field.Tag))
 			}
-			return nil
 		}
 	case 7:
 		{
 
-			bytes, err := pdk.BytesDecode(buffer)
+			data, err := pdk.BytesDecode(buffer)
 			if err != nil {
 				return err
 			}
-			innerBuffer := memory.Alloc(0)
-			innerBuffer.Write(bytes)
-			defer memory.Dealloc(innerBuffer)
-			for innerBuffer.Len() != 0 {
-				value, err := pdk.SignedNumberDecoder(field.Tags.Protobuf.WireType, innerBuffer)
+			count := 0
+			for _, b := range data {
+				if b < 0x80 {
+					count++
+				}
+			}
+			x.Numbers = slices.Grow(x.Numbers, count)
+			packed := bytes.NewBuffer(data)
+			for packed.Len() != 0 {
+				value, err := pdk.SignedNumberDecoder(field.Tags.Protobuf.WireType, packed)
 				if err != nil {
 					return err
 				}
@@ -344,55 +332,60 @@ func (x *ComplexMessage) Decode(field *metadata.Field, buffer *bytes.Buffer) err
 	case 8:
 		{
 
-			x.Metadata = make(map[string]string)
-			i := 0
+			if x.Metadata == nil {
+				x.Metadata = make(map[string]string, pdk.CountEntries(field.Tag, buffer.Bytes()))
+			}
 			for {
-				if i != 0 {
-					i, _, read, err := pdk.TagPeek(buffer)
+				data, err := pdk.BytesDecode(buffer)
+				if err != nil {
+					return err
+				}
+				var key string
+				var item string
+
+				// The buffer is limited to the entry while it is decoded.
+				rest := *buffer
+				*buffer = *bytes.NewBuffer(data)
+				for buffer.Len() != 0 {
+					number, wireType, err := pdk.TagDecode(buffer)
 					if err != nil {
-						if err == io.EOF {
-							return nil
-						}
 						return err
 					}
-					if i != int32(field.Tags.Protobuf.FieldNum) {
-						break
+					switch {
+					case number == 1 && wireType == pdk.WireType(field.KeyTag[0]&7):
+						{
+
+							value, err := pdk.StringDecode(buffer)
+							if err != nil {
+								return err
+							}
+							key = value
+						}
+					case number == 2 && wireType == pdk.WireType(field.ValueTag[0]&7):
+						{
+
+							value, err := pdk.StringDecode(buffer)
+							if err != nil {
+								return err
+							}
+							item = value
+						}
+					default:
+						{
+							if err := pdk.Skip(buffer, number, wireType); err != nil {
+								return err
+							}
+						}
 					}
-					read()
 				}
-				i++
-				bytes, err := pdk.BytesDecode(buffer)
-				if err != nil {
+				*buffer = rest
+				x.Metadata[key] = item
+
+				if !bytes.HasPrefix(buffer.Bytes(), field.Tag) {
 					return nil
 				}
-				innerBuffer := memory.Alloc(0)
-				innerBuffer.Write(bytes)
-				_, _, err = pdk.TagDecode(innerBuffer)
-				if err != nil {
-					memory.Dealloc(innerBuffer)
-					return err
-				}
-
-				key, err := pdk.StringDecode(innerBuffer)
-				if err != nil {
-					return err
-				}
-
-				_, _, err = pdk.TagDecode(innerBuffer)
-				if err != nil {
-					memory.Dealloc(innerBuffer)
-					return err
-				}
-
-				value, err := pdk.StringDecode(innerBuffer)
-				if err != nil {
-					return err
-				}
-
-				x.Metadata[string(key)] = string(value)
-				memory.Dealloc(innerBuffer)
+				buffer.Next(len(field.Tag))
 			}
-			return nil
 		}
 	case 9:
 		{
@@ -437,22 +430,22 @@ func (x *ComplexMessage) IsZero(field *metadata.Field) bool {
 	case 5:
 		{
 
-			return x.IsActive == false
+			return !x.IsActive
 		}
 	case 6:
 		{
 
-			return x.Tags == nil
+			return len(x.Tags) == 0
 		}
 	case 7:
 		{
 
-			return x.Numbers == nil
+			return len(x.Numbers) == 0
 		}
 	case 8:
 		{
 
-			return x.Metadata == nil
+			return len(x.Metadata) == 0
 		}
 	case 9:
 		{
@@ -478,7 +471,6 @@ type AddressInfo struct {
 }
 
 func (x *AddressInfo) Init() {
-
 }
 
 func (x *AddressInfo) Type() metadata.Type {
@@ -608,7 +600,6 @@ type ExtraData struct {
 }
 
 func (x *ExtraData) Init() {
-
 }
 
 func (x *ExtraData) Type() metadata.Type {
@@ -632,27 +623,19 @@ func (x *ExtraData) Encode(field *metadata.Field, buffer *bytes.Buffer) error {
 	case 3:
 		{
 
-			innerBuffer := memory.Alloc(0)
-			defer memory.Dealloc(innerBuffer)
+			pdk.UvarintInlineEncode(uint64(len(x.Flags)), buffer)
 			for _, value := range x.Flags {
-				pdk.BoolInlineEncode(value, innerBuffer)
+				pdk.BoolInlineEncode(value, buffer)
 			}
-			bytes := pdk.BufferEncode(innerBuffer)
-			bytes.WriteTo(buffer)
-			memory.Dealloc(bytes)
 			return nil
 		}
 	case 4:
 		{
 
-			innerBuffer := memory.Alloc(0)
-			defer memory.Dealloc(innerBuffer)
+			pdk.UvarintInlineEncode(uint64(len(x.Config)*8), buffer)
 			for _, value := range x.Config {
-				pdk.Float64InlineEncode(value, innerBuffer)
+				pdk.Float64InlineEncode(value, buffer)
 			}
-			bytes := pdk.BufferEncode(innerBuffer)
-			bytes.WriteTo(buffer)
-			memory.Dealloc(bytes)
 			return nil
 		}
 	default:
@@ -688,15 +671,14 @@ func (x *ExtraData) Decode(field *metadata.Field, buffer *bytes.Buffer) error {
 	case 3:
 		{
 
-			bytes, err := pdk.BytesDecode(buffer)
+			data, err := pdk.BytesDecode(buffer)
 			if err != nil {
 				return err
 			}
-			innerBuffer := memory.Alloc(0)
-			innerBuffer.Write(bytes)
-			defer memory.Dealloc(innerBuffer)
-			for innerBuffer.Len() != 0 {
-				value, err := pdk.BoolDecode(innerBuffer)
+			x.Flags = slices.Grow(x.Flags, len(data)/1)
+			packed := bytes.NewBuffer(data)
+			for packed.Len() != 0 {
+				value, err := pdk.BoolDecode(packed)
 				if err != nil {
 					return err
 				}
@@ -707,15 +689,14 @@ func (x *ExtraData) Decode(field *metadata.Field, buffer *bytes.Buffer) error {
 	case 4:
 		{
 
-			bytes, err := pdk.BytesDecode(buffer)
+			data, err := pdk.BytesDecode(buffer)
 			if err != nil {
 				return err
 			}
-			innerBuffer := memory.Alloc(0)
-			innerBuffer.Write(bytes)
-			defer memory.Dealloc(innerBuffer)
-			for innerBuffer.Len() != 0 {
-				value, err := pdk.Float64Decode(innerBuffer)
+			x.Config = slices.Grow(x.Config, len(data)/8)
+			packed := bytes.NewBuffer(data)
+			for packed.Len() != 0 {
+				value, err := pdk.Float64Decode(packed)
 				if err != nil {
 					return err
 				}
@@ -745,12 +726,12 @@ func (x *ExtraData) IsZero(field *metadata.Field) bool {
 	case 3:
 		{
 
-			return x.Flags == nil
+			return len(x.Flags) == 0
 		}
 	case 4:
 		{
 
-			return x.Config == nil
+			return len(x.Config) == 0
 		}
 	default:
 		{
@@ -772,7 +753,6 @@ type NestedMessage struct {
 }
 
 func (x *NestedMessage) Init() {
-
 }
 
 func (x *NestedMessage) Type() metadata.Type {
@@ -785,34 +765,34 @@ func (x *NestedMessage) Encode(field *metadata.Field, buffer *bytes.Buffer) erro
 		{
 
 			data, err := protolizer.StaticCodec().InlineMarshal(x.Person)
-			defer memory.Dealloc(data)
 			if err != nil {
+				memory.Dealloc(data)
 				return err
 			}
-
 			pdk.BufferInlineEncode(data, buffer)
+			memory.Dealloc(data)
 			return nil
 		}
 	case 2:
 		{
 
 			data, err := protolizer.StaticCodec().InlineMarshal(x.Address)
-			defer memory.Dealloc(data)
 			if err != nil {
+				memory.Dealloc(data)
 				return err
 			}
-
 			pdk.BufferInlineEncode(data, buffer)
+			memory.Dealloc(data)
 			return nil
 		}
 	case 3:
 		{
 
-			for i, x := range x.Phones {
+			for i, value := range x.Phones {
 				if i != 0 {
 					buffer.Write(field.Tag)
 				}
-				pdk.StringInlineEncode(x, buffer)
+				pdk.StringInlineEncode(value, buffer)
 			}
 			return nil
 		}
@@ -820,23 +800,24 @@ func (x *NestedMessage) Encode(field *metadata.Field, buffer *bytes.Buffer) erro
 		{
 
 			data, err := protolizer.StaticCodec().InlineMarshal(x.Extra)
-			defer memory.Dealloc(data)
 			if err != nil {
+				memory.Dealloc(data)
 				return err
 			}
-
 			pdk.BufferInlineEncode(data, buffer)
+			memory.Dealloc(data)
 			return nil
 		}
 	case 5:
 		{
 
-			for i, value := range x.PersonArray {
+			for i := range x.PersonArray {
 				if i != 0 {
 					buffer.Write(field.Tag)
 				}
-				data, err := protolizer.StaticCodec().InlineMarshal(&value)
+				data, err := protolizer.StaticCodec().InlineMarshal(&x.PersonArray[i])
 				if err != nil {
+					memory.Dealloc(data)
 					return err
 				}
 				pdk.BufferInlineEncode(data, buffer)
@@ -856,86 +837,62 @@ func (x *NestedMessage) Decode(field *metadata.Field, buffer *bytes.Buffer) erro
 	case 1:
 		{
 
-			value := &SimplePerson{}
-			if err := protolizer.StaticCodec().UnmarshalFromBuffer(value, buffer); err != nil {
-				return err
+			if x.Person == nil {
+				x.Person = new(SimplePerson)
+				x.Person.Init()
 			}
-			x.Person = value
-			return nil
+			return protolizer.StaticCodec().UnmarshalFromBuffer(x.Person, buffer)
 		}
 	case 2:
 		{
 
-			value := &AddressInfo{}
-			if err := protolizer.StaticCodec().UnmarshalFromBuffer(value, buffer); err != nil {
-				return err
+			if x.Address == nil {
+				x.Address = new(AddressInfo)
+				x.Address.Init()
 			}
-			x.Address = value
-			return nil
+			return protolizer.StaticCodec().UnmarshalFromBuffer(x.Address, buffer)
 		}
 	case 3:
 		{
 
-			i := 0
+			x.Phones = slices.Grow(x.Phones, pdk.CountEntries(field.Tag, buffer.Bytes()))
 			for {
-				if i != 0 {
-					i, _, read, err := pdk.TagPeek(buffer)
-					if err != nil {
-						if err == io.EOF {
-							return nil
-						}
-						return err
-					}
-					if i != int32(field.Tags.Protobuf.FieldNum) {
-						break
-					}
-					read()
-				}
-				i++
 				value, err := pdk.StringDecode(buffer)
 				if err != nil {
+					return err
+				}
+				x.Phones = append(x.Phones, value)
+				if !bytes.HasPrefix(buffer.Bytes(), field.Tag) {
 					return nil
 				}
-				x.Phones = append(x.Phones, string(value))
+				buffer.Next(len(field.Tag))
 			}
-			return nil
 		}
 	case 4:
 		{
 
-			value := &ExtraData{}
-			if err := protolizer.StaticCodec().UnmarshalFromBuffer(value, buffer); err != nil {
-				return err
+			if x.Extra == nil {
+				x.Extra = new(ExtraData)
+				x.Extra.Init()
 			}
-			x.Extra = value
-			return nil
+			return protolizer.StaticCodec().UnmarshalFromBuffer(x.Extra, buffer)
 		}
 	case 5:
 		{
 
-			i := 0
+			x.PersonArray = slices.Grow(x.PersonArray, pdk.CountEntries(field.Tag, buffer.Bytes()))
 			for {
-				if i != 0 {
-					i, _, read, err := pdk.TagPeek(buffer)
-					if err != nil {
-						if err == io.EOF {
-							return nil
-						}
-						return err
-					}
-					if i != int32(field.Tags.Protobuf.FieldNum) {
-						break
-					}
-					read()
-				}
-				i++
-				value := &SimplePerson{}
+				x.PersonArray = append(x.PersonArray, SimplePerson{})
+				value := &x.PersonArray[len(x.PersonArray)-1]
+				value.Init()
 				if err := protolizer.StaticCodec().UnmarshalFromBuffer(value, buffer); err != nil {
+					return err
+				}
+				if !bytes.HasPrefix(buffer.Bytes(), field.Tag) {
 					return nil
 				}
-				x.PersonArray = append(x.PersonArray, *value)
+				buffer.Next(len(field.Tag))
 			}
-			return nil
 		}
 	default:
 		{
@@ -959,7 +916,7 @@ func (x *NestedMessage) IsZero(field *metadata.Field) bool {
 	case 3:
 		{
 
-			return x.Phones == nil
+			return len(x.Phones) == 0
 		}
 	case 4:
 		{
@@ -969,7 +926,7 @@ func (x *NestedMessage) IsZero(field *metadata.Field) bool {
 	case 5:
 		{
 
-			return x.PersonArray == nil
+			return len(x.PersonArray) == 0
 		}
 	default:
 		{

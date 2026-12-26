@@ -201,6 +201,7 @@ Protolizer uses standard protobuf struct tags with the following format:
 - `fixed64` - Fixed 64-bit values (double, fixed64, sfixed64)
 - `bytes` - Length-delimited (string, bytes, messages, packed repeated)
 - `fixed32` - Fixed 32-bit values (float, fixed32, sfixed32)
+- `zigzag32`, `zigzag64` - Variable-length integers for sint32 and sint64
 
 ### Labels
 - `opt` - Optional field
@@ -277,6 +278,7 @@ Each field is prefixed with a tag containing:
 - **Reflection Overhead**: Uses reflection for type introspection, which has some performance cost
 - **Memory Allocation**: Creates temporary objects during marshaling/unmarshaling
 - **Type Registration**: Types should be registered once at startup, not per operation
+- **Bytes Are Not Copied**: Decoded `bytes` fields share the memory of the input. Do not change the input while the message is in use, or decode a copy of it (`bytes.Clone`)
 - **Large Messages**: For very large messages, consider streaming approaches
 
 ## 🤝 Contributing

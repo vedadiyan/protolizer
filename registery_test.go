@@ -350,3 +350,23 @@ func TestImportModuleEmptyData(t *testing.T) {
 		t.Fatal("expected non-nil module")
 	}
 }
+
+type exportNode struct {
+	Name string      `protobuf:"bytes,1,opt,name=name,proto3"`
+	Next *exportNode `protobuf:"bytes,2,opt,name=next,proto3"`
+}
+
+func TestExportModuleRecursiveType(t *testing.T) {
+	metadata.RegisterTypeFor[exportNode]()
+	data, err := protolizer.ExportModule[exportNode]()
+	if err != nil {
+		t.Fatal(err)
+	}
+	module, err := protolizer.ImportModule(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(module.Types) != 1 {
+		t.Fatalf("got %d types, want 1", len(module.Types))
+	}
+}
