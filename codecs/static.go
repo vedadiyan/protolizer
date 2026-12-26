@@ -31,7 +31,45 @@ type (
 	// Static encodes and decodes types with generated code. It has no state and is
 	// safe for concurrent use.
 	Static struct{}
+	// nesting counts the large messages that are being decoded inside each other.
+	nesting struct {
+		mut    sync.Mutex
+		depths map[*bytes.Buffer]int
+	}
 )
+
+// maxFlatLength is the length up to which the nesting of a message does not have
+// to be counted. Every level takes at least two bytes, so a message of this length
+// cannot have more than maxDepth levels.
+const maxFlatLength = 2 * maxDepth
+
+// _nesting belongs to the static codec. Nested messages are decoded from the same
+// buffer as the message around them, so the buffer identifies them. The depth
+// cannot be passed on, because it would have to go through generated code.
+var _nesting = nesting{depths: make(map[*bytes.Buffer]int)}
+
+// enter adds a level. It returns errTooDeep if there are already maxDepth of them.
+func (n *nesting) enter(data *bytes.Buffer) error {
+	n.mut.Lock()
+	defer n.mut.Unlock()
+	depth := n.depths[data]
+	if depth == maxDepth {
+		return errTooDeep
+	}
+	n.depths[data] = depth + 1
+	return nil
+}
+
+// leave removes a level.
+func (n *nesting) leave(data *bytes.Buffer) {
+	n.mut.Lock()
+	defer n.mut.Unlock()
+	if n.depths[data] == 1 {
+		delete(n.depths, data)
+		return
+	}
+	n.depths[data]--
+}
 
 // _readers holds buffers for reading data that they do not own.
 var _readers = sync.Pool{
@@ -101,7 +139,7 @@ func (*Static) Unmarshal(data []byte, v Reflected) error {
 
 // UnmarshalFromBuffer decodes a nested message, which starts with its length, to
 // v. Fields that are not in the message keep their values. Bytes in v share the
-// memory of data.
+// memory of data. Messages that are nested too deeply lead to an error.
 func (*Static) UnmarshalFromBuffer(v Reflected, data *bytes.Buffer) error {
 	typ := v.Type()
 	l, err := pdk.UvarintDecode(data)
@@ -114,6 +152,12 @@ func (*Static) UnmarshalFromBuffer(v Reflected, data *bytes.Buffer) error {
 	// The buffer is limited to the message while it is decoded, so that its lists
 	// cannot continue in the message around it.
 	message := data.Next(int(l))
+	if l > maxFlatLength && typ.IsRecursive() {
+		if err := _nesting.enter(data); err != nil {
+			return err
+		}
+		defer _nesting.leave(data)
+	}
 	rest := *data
 	*data = *bytes.NewBuffer(message[:len(message):len(message)])
 	err = decodeBuffer(v, &typ, data)

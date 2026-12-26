@@ -92,8 +92,9 @@ type (
 		// FieldsIndexer maps field numbers to fields.
 		FieldsIndexer map[int]*Field `protobuf:"bytes,3,rep,name=fields_indexer,proto3" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 
-		pointer reflect.Type
-		plain   bool
+		pointer   reflect.Type
+		plain     bool
+		recursive bool
 	}
 
 	// registry holds the registered types by their name and by their Go type.
@@ -240,6 +241,7 @@ func newType(t reflect.Type, name string) *Type {
 	}
 	out.pointer = reflect.PointerTo(t)
 	out.plain = isPlain(t, out.Fields)
+	out.recursive = leadsTo(t, t, make(map[reflect.Type]bool))
 	return out
 }
 
@@ -251,6 +253,38 @@ func isPlain(t reflect.Type, fields []*Field) bool {
 		}
 	}
 	return t.NumField() == len(fields)
+}
+
+// leadsTo returns whether a value of type from can contain a value of type to in
+// one of its fields. Types that were already visited are not considered again.
+func leadsTo(from reflect.Type, to reflect.Type, visited map[reflect.Type]bool) bool {
+	switch from.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+		{
+			return from.Elem() == to || leadsTo(from.Elem(), to, visited)
+		}
+	case reflect.Struct:
+		{
+			if visited[from] {
+				return false
+			}
+			visited[from] = true
+			for i := range from.NumField() {
+				field := from.Field(i).Type
+				if field == to || leadsTo(field, to, visited) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// IsRecursive returns whether a message of this type can contain another one of
+// the same type. It is always true for a description that was not created from a Go
+// type.
+func (t *Type) IsRecursive() bool {
+	return t.recursive || t.pointer == nil
 }
 
 // IsPointer returns whether pointer is the pointer to the Go type that is described. It

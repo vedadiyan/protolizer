@@ -370,3 +370,21 @@ func TestExportModuleRecursiveType(t *testing.T) {
 		t.Fatalf("got %d types, want 1", len(module.Types))
 	}
 }
+
+func TestExportModuleErrors(t *testing.T) {
+	type unknown struct {
+		Value int `protobuf:"varint,1,opt,name=value,proto3"`
+	}
+	if _, err := protolizer.ExportModule[int](); err == nil {
+		t.Error("expected an error for a type that is not a struct")
+	}
+	if _, err := protolizer.ExportModule[*unknown](); err == nil {
+		t.Error("expected an error for a type that is not registered")
+	}
+	if _, err := protolizer.ImportModule([]byte{0x0a, 0x05}); err == nil {
+		t.Error("expected an error for invalid data")
+	}
+	if protolizer.TypelessCodec() == nil {
+		t.Error("TypelessCodec() = nil")
+	}
+}
