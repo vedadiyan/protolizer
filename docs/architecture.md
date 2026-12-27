@@ -14,7 +14,7 @@
 
 `metadata` reads the struct tags of a type once and stores the description under its name and its Go type. The registry is replaced as a whole, so it is read without a lock.
 
-`Dynamic.Register` creates an encoder and a decoder for every field in advance. `Typeless` does the same for a description.
+`Dynamic.Register` creates an encoder and a decoder for every field in advance. `Typeless` does the same for a description. If it does not come from a Go type, a nested message is searched by its name when it is needed first.
 
 ## Encoding
 

@@ -293,6 +293,16 @@ func (t *Type) IsPointer(pointer reflect.Type) bool {
 	return t.pointer != nil && t.pointer == pointer
 }
 
+// MessageOf returns the description of the message in a field of this type: the one of
+// the field itself, of the items of its list, or of the values of its map. It returns
+// nil for other fields, and for a description that was not created from a Go type.
+func (t *Type) MessageOf(f *Field) *Type {
+	if t.pointer == nil {
+		return nil
+	}
+	return CaptureType(util.GetElemenType(t.pointer.Elem().FieldByIndex(f.FieldIndex).Type))
+}
+
 // IsPlain returns whether the type has only fields of the message, and no lists.
 // Its values can then be reset as a whole. It is always false for a description
 // that was not created from a Go type.

@@ -2,6 +2,7 @@ package codecs
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/vedadiyan/protolizer/metadata"
@@ -264,7 +265,7 @@ func TestTypelessUnknownType(t *testing.T) {
 	}
 }
 
-func TestTypelessStructUnsupported(t *testing.T) {
+func TestTypelessStructValue(t *testing.T) {
 	metadata.RegisterTypeFor[typelessRootMessage]()
 
 	typ := metadata.CaptureTypeFor[typelessRootMessage]()
@@ -276,12 +277,8 @@ func TestTypelessStructUnsupported(t *testing.T) {
 		"Nested": typelessNestedMessage{Name: "test"},
 	}, typ)
 
-	if err == nil {
-		t.Fatal("expected struct unsupported error")
-	}
-
-	if err.Error() != "typeless coded does not support structs" {
-		t.Fatalf("error = %q", err)
+	if err == nil || !strings.Contains(err.Error(), "for a message but got codecs.typelessNestedMessage") {
+		t.Fatalf("error = %v", err)
 	}
 }
 

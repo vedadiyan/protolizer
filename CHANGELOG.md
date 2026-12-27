@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- The typeless codec supports nested messages, also in lists and maps, and recursive types.
+- `Type.MessageOf` returns the description of the message in a field.
+
+### Fixed
+
+- The typeless codec keeps fields that are set to their zero value if the Go type of the field is a pointer. Before, an empty `optional` field was lost.
+- The typeless codec cuts integers to the size of the field when it decodes them, like the other codecs, and returns an error if an integer does not fit when it encodes. Before, it wrote a wrong value.
+
 ## 1.1.0 - 2026-12-27
 
 ### Added

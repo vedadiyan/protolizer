@@ -61,7 +61,13 @@ The typeless codec uses the description of a registered type, and the Go names o
     data, err := codec.Marshal(map[string]any{"Name": "Ann", "Age": int64(30)}, typ)
     values, err := codec.Unmarshal(data, typ)
 
-Integers are returned as `int64` or `uint64`, lists as `[]any`, and maps as `map[any]any`. Nested messages are not supported.
+Integers are returned as `int64` or `uint64`, lists as `[]any`, maps as `map[any]any`, and nested messages as `map[string]any`:
+
+    codec.Marshal(map[string]any{"Name": "Ann", "Address": map[string]any{"City": "Singapore"}}, typ)
+
+A field whose Go type is a pointer is encoded if it is in the map, also with a zero value. All others are left out if they are zero. An integer that does not fit in its field is an error.
+
+The types of nested messages are registered together with `typ`. Descriptions that do not come from a Go type, such as the ones of `ImportModule`, must be registered one by one. Nested messages are then found by the names in the description.
 
 ## Tags
 
