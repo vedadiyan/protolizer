@@ -2,7 +2,7 @@
 
 Protolizer encodes and decodes Protocol Buffers in Go. Messages are Go structs with protobuf tags, generated code, or plain maps. They are compatible with other protobuf libraries.
 
-Protolizer uses only the standard library. Google's library is needed only for tests and benchmarks.
+Protolizer uses only the standard library. Google's library is needed only for a benchmark that compares both.
 
 ## Installation
 
@@ -102,16 +102,18 @@ The label is `opt`, or `rep` for lists and maps. A map also needs the tags `prot
 
 Time and allocations for the messages in `benchmarks/test.proto`, on an Intel Xeon with two cores:
 
-| | Google | Static | Dynamic |
-|---|---|---|---|
-| Marshal simple | 80 ns, 1 | 67 ns, 1 | 77 ns, 1 |
-| Marshal complex | 1194 ns, 17 | 470 ns, 1 | 532 ns, 3 |
-| Marshal nested | 364 ns, 1 | 465 ns, 1 | 360 ns, 1 |
-| Unmarshal simple | 72 ns, 1 | 62 ns, 1 | 71 ns, 1 |
-| Unmarshal complex | 1339 ns, 36 | 690 ns, 16 | 969 ns, 18 |
-| Unmarshal nested | 644 ns, 17 | 607 ns, 15 | 614 ns, 10 |
+| | Google | Static | Dynamic | Typeless |
+|---|---|---|---|---|
+| Marshal simple | 80 ns, 1 | 51 ns, 1 | 77 ns, 1 | 90 ns, 1 |
+| Marshal complex | 1198 ns, 17 | 287 ns, 1 | 542 ns, 3 | 724 ns, 9 |
+| Marshal nested | 364 ns, 1 | 291 ns, 1 | 371 ns, 1 | 596 ns, 1 |
+| Unmarshal simple | 72 ns, 1 | 50 ns, 1 | 70 ns, 1 | 194 ns, 5 |
+| Unmarshal complex | 1340 ns, 36 | 644 ns, 16 | 876 ns, 18 | 1494 ns, 42 |
+| Unmarshal nested | 645 ns, 17 | 585 ns, 15 | 550 ns, 10 | 1479 ns, 43 |
 
-Protolizer uses the memory of lists again when it decodes to the same message. Run the benchmarks with `go test -run xxx -bench . -benchmem ./...`.
+The typeless codec creates a new map for every message, so it needs more allocations to decode.
+
+Protolizer uses the memory of lists again when the static and dynamic codecs decode to the same message. Run the benchmarks with `go test -run xxx -bench . -benchmem ./...`.
 
 ## Limitations
 

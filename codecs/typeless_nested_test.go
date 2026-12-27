@@ -247,16 +247,10 @@ func TestTypelessDepth(t *testing.T) {
 	if _, err := tl.Unmarshal(data, typ); err != nil {
 		t.Errorf("got %v", err)
 	}
-	data = append([]byte{0x42}, append(appendUvarintForTest(uint64(len(data))), data...)...)
+	data = pdk.AppendBytes([]byte{0x42}, data)
 	if _, err := tl.Unmarshal(data, typ); !errors.Is(err, errTooDeep) {
 		t.Errorf("got %v", err)
 	}
-}
-
-func appendUvarintForTest(n uint64) []byte {
-	buffer := new(bytes.Buffer)
-	pdk.UvarintInlineEncode(n, buffer)
-	return buffer.Bytes()
 }
 
 // describe returns a description that does not belong to a Go type.

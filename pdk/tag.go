@@ -1,75 +1,39 @@
 package pdk
 
-import (
-	"bytes"
-	"fmt"
-	"io"
-)
+import "errors"
 
-// TagEncode encodes a tag, which consists of a field number and a wire type. It
-// returns an error if one of them is invalid.
-func TagEncode(fieldNumber int32, wireType WireType) (*bytes.Buffer, error) {
-	if fieldNumber < 1 {
-		return nil, fmt.Errorf("field number must be positive")
-	}
-	if wireType > 5 {
-		return nil, fmt.Errorf("invalid wire type")
-	}
+// MaxFieldNumber is the highest number a field can have.
+const MaxFieldNumber = 1<<29 - 1
 
-	tag := (int64(fieldNumber) << 3) | int64(wireType)
-	return UvarintEncode(uint64(tag)), nil
-}
+// errFieldNumber is returned if a tag has a field number that is not allowed.
+var errFieldNumber = errors.New("invalid field number")
 
-// TagInlineEncode appends a tag. It returns an error if the field number or the
-// wire type is invalid.
-func TagInlineEncode(fieldNumber int32, wireType WireType, buffer *bytes.Buffer) error {
-	if fieldNumber < 1 {
-		return fmt.Errorf("field number must be positive")
-	}
-	if wireType > 5 {
-		return fmt.Errorf("invalid wire type")
-	}
-
-	tag := (int64(fieldNumber) << 3) | int64(wireType)
-	UvarintInlineEncode(uint64(tag), buffer)
-	return nil
-}
-
-// TagDecode reads a tag and returns its field number and wire type.
-func TagDecode(data *bytes.Buffer) (int32, WireType, error) {
-	tag, err := UvarintDecode(data)
+// ReadTag reads a tag. It returns its field number and wire type, and the remaining
+// data.
+func ReadTag(data []byte) (int32, WireType, []byte, error) {
+	value, rest, err := ReadUvarint(data)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, data, err
 	}
-
-	fieldNumber := int32(tag >> 3)
-	wireType := WireType(tag & 0x7)
-
-	if fieldNumber < 1 {
-		return 0, 0, fmt.Errorf("invalid field number")
+	number := value >> 3
+	if number < 1 || number > MaxFieldNumber {
+		return 0, 0, data, errFieldNumber
 	}
-
-	return fieldNumber, wireType, nil
+	return int32(number), TagWireType(byte(value)), rest, nil
 }
 
-// TagPeek returns the field number and wire type of the next tag without
-// reading it. The returned function removes the tag from the buffer. The error
-// is io.EOF if the buffer is empty.
-func TagPeek(data *bytes.Buffer) (int32, WireType, func(), error) {
-	if data.Len() == 0 {
-		return 0, 0, nil, io.EOF
-	}
-	l, tag, err := UvarintPeek(data)
-	if err != nil {
-		return 0, 0, nil, err
-	}
+// TagWireType returns the wire type of a tag, which is in its first byte.
+func TagWireType(first byte) WireType {
+	return WireType(first & 7)
+}
 
-	fieldNumber := int32(tag >> 3)
-	wireType := WireType(tag & 0x7)
+// HasTag returns whether data starts with an encoded tag. This is faster than reading
+// the tag if it is known which one is next.
+func HasTag(data []byte, tag []byte) bool {
+	return len(data) >= len(tag) && len(tag) != 0 && data[0] == tag[0] && (len(tag) == 1 || string(data[1:len(tag)]) == string(tag[1:]))
+}
 
-	if fieldNumber < 1 {
-		return 0, 0, nil, fmt.Errorf("invalid field number")
-	}
-
-	return fieldNumber, wireType, func() { data.Next(l) }, nil
+// AppendTag appends a tag, whose field number and wire type must be valid.
+func AppendTag(out []byte, fieldNumber int32, wireType WireType) []byte {
+	return AppendUvarint(out, uint64(fieldNumber)<<3|uint64(wireType))
 }

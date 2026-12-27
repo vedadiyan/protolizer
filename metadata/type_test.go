@@ -38,14 +38,14 @@ func TestGetWireType(t *testing.T) {
 		in   string
 		want pdk.WireType
 	}{
-		{"varint", "varint", WireTypeVarint},
-		{"fixed64", "fixed64", WireTypeI64},
-		{"bytes", "bytes", WireTypeLen},
-		{"start group", "start_group", WireTypeSGroup},
-		{"end group", "end_group", WireTypeEGroup},
-		{"fixed32", "fixed32", WireTypeI32},
-		{"unknown", "unknown", WireTypeVarint},
-		{"empty", "", WireTypeVarint},
+		{"varint", "varint", pdk.WireTypeVarint},
+		{"fixed64", "fixed64", pdk.WireTypeI64},
+		{"bytes", "bytes", pdk.WireTypeLen},
+		{"start group", "start_group", pdk.WireTypeSGroup},
+		{"end group", "end_group", pdk.WireTypeEGroup},
+		{"fixed32", "fixed32", pdk.WireTypeI32},
+		{"unknown", "unknown", pdk.WireTypeVarint},
+		{"empty", "", pdk.WireTypeVarint},
 	}
 
 	for _, tt := range tests {
@@ -67,7 +67,7 @@ func TestParseProtoTag(t *testing.T) {
 			"full",
 			"bytes,1,opt,name=foo,proto3",
 			&ProtobufInfo{
-				WireType: WireTypeLen,
+				WireType: pdk.WireTypeLen,
 				FieldNum: 1,
 				Label:    "opt",
 				Name:     "foo",
@@ -78,7 +78,7 @@ func TestParseProtoTag(t *testing.T) {
 			"quoted",
 			`"varint,2,opt,name=id,proto3"`,
 			&ProtobufInfo{
-				WireType: WireTypeVarint,
+				WireType: pdk.WireTypeVarint,
 				FieldNum: 2,
 				Label:    "opt",
 				Name:     "id",
@@ -89,7 +89,7 @@ func TestParseProtoTag(t *testing.T) {
 			"protobuf prefix",
 			`protobuf:bytes,3,opt,name=data,proto3`,
 			&ProtobufInfo{
-				WireType: WireTypeLen,
+				WireType: pdk.WireTypeLen,
 				FieldNum: 3,
 				Label:    "opt",
 				Name:     "data",
@@ -100,7 +100,7 @@ func TestParseProtoTag(t *testing.T) {
 			"oneof",
 			"bytes,5,opt,name=value,proto3,oneof",
 			&ProtobufInfo{
-				WireType: WireTypeLen,
+				WireType: pdk.WireTypeLen,
 				FieldNum: 5,
 				Label:    "opt",
 				Name:     "value",
@@ -112,7 +112,7 @@ func TestParseProtoTag(t *testing.T) {
 			"two segments",
 			"varint,10",
 			&ProtobufInfo{
-				WireType: WireTypeVarint,
+				WireType: pdk.WireTypeVarint,
 				FieldNum: 10,
 			},
 		},
@@ -120,7 +120,7 @@ func TestParseProtoTag(t *testing.T) {
 			"three segments",
 			"fixed32,11,rep",
 			&ProtobufInfo{
-				WireType: WireTypeI32,
+				WireType: pdk.WireTypeI32,
 				FieldNum: 11,
 				Label:    "rep",
 			},
@@ -129,7 +129,7 @@ func TestParseProtoTag(t *testing.T) {
 			"four segments",
 			"fixed64,12,opt,name=created",
 			&ProtobufInfo{
-				WireType: WireTypeI64,
+				WireType: pdk.WireTypeI64,
 				FieldNum: 12,
 				Label:    "opt",
 				Name:     "created",
@@ -139,7 +139,7 @@ func TestParseProtoTag(t *testing.T) {
 			"unknown wire type",
 			"unknown,15,opt,name=x,proto3",
 			&ProtobufInfo{
-				WireType: WireTypeVarint,
+				WireType: pdk.WireTypeVarint,
 				FieldNum: 15,
 				Label:    "opt",
 				Name:     "x",
@@ -214,8 +214,8 @@ func TestNewTags(t *testing.T) {
 			t.Fatal("expected protobuf metadata")
 		}
 
-		if tags.Protobuf.WireType != WireTypeLen {
-			t.Fatalf("got wire type %d, want %d", tags.Protobuf.WireType, WireTypeLen)
+		if tags.Protobuf.WireType != pdk.WireTypeLen {
+			t.Fatalf("got wire type %d, want %d", tags.Protobuf.WireType, pdk.WireTypeLen)
 		}
 
 		if tags.Protobuf.FieldNum != 1 {
@@ -230,12 +230,12 @@ func TestNewTags(t *testing.T) {
 	t.Run("map", func(t *testing.T) {
 		tags := newTags(typ.Field(1).Tag)
 
-		if tags.MapKey != WireTypeLen {
-			t.Fatalf("got map key wire type %d, want %d", tags.MapKey, WireTypeLen)
+		if tags.MapKey != pdk.WireTypeLen {
+			t.Fatalf("got map key wire type %d, want %d", tags.MapKey, pdk.WireTypeLen)
 		}
 
-		if tags.MapValue != WireTypeVarint {
-			t.Fatalf("got map value wire type %d, want %d", tags.MapValue, WireTypeVarint)
+		if tags.MapValue != pdk.WireTypeVarint {
+			t.Fatalf("got map value wire type %d, want %d", tags.MapValue, pdk.WireTypeVarint)
 		}
 
 		if tags.JsonName != "map" {
@@ -271,11 +271,11 @@ func TestNewTagsWithoutOptionalTags(t *testing.T) {
 		t.Fatalf("got json name %q, want empty", tags.JsonName)
 	}
 
-	if tags.MapKey != WireTypeVarint {
+	if tags.MapKey != pdk.WireTypeVarint {
 		t.Fatalf("got map key %d, want 0", tags.MapKey)
 	}
 
-	if tags.MapValue != WireTypeVarint {
+	if tags.MapValue != pdk.WireTypeVarint {
 		t.Fatalf("got map value %d, want 0", tags.MapValue)
 	}
 }
@@ -375,13 +375,10 @@ func TestNewFieldSlice(t *testing.T) {
 		t.Fatal("expected encoded tag")
 	}
 
-	expected, err := pdk.TagEncode(9, WireTypeLen)
-	if err != nil {
-		t.Fatal(err)
-	}
+	expected := pdk.AppendTag(nil, 9, pdk.WireTypeLen)
 
-	if string(field.Tag) != expected.String() {
-		t.Fatalf("got tag %x, want %x", field.Tag, expected.Bytes())
+	if string(field.Tag) != string(expected) {
+		t.Fatalf("got tag %x, want %x", field.Tag, expected)
 	}
 }
 
@@ -757,31 +754,22 @@ func TestNewFieldTagEncoding(t *testing.T) {
 
 	field := newField(reflect.TypeOf(Example{}).Field(0))
 
-	tag, err := pdk.TagEncode(300, WireTypeVarint)
-	if err != nil {
-		t.Fatal(err)
+	tag := pdk.AppendTag(nil, 300, pdk.WireTypeVarint)
+
+	if string(field.Tag) != string(tag) {
+		t.Fatalf("got tag %x, want %x", field.Tag, tag)
 	}
 
-	if string(field.Tag) != tag.String() {
-		t.Fatalf("got tag %x, want %x", field.Tag, tag.Bytes())
+	keyTag := pdk.AppendTag(nil, 1, pdk.WireTypeI64)
+
+	if string(field.KeyTag) != string(keyTag) {
+		t.Fatalf("got key tag %x, want %x", field.KeyTag, keyTag)
 	}
 
-	keyTag, err := pdk.TagEncode(1, WireTypeI64)
-	if err != nil {
-		t.Fatal(err)
-	}
+	valueTag := pdk.AppendTag(nil, 2, pdk.WireTypeI32)
 
-	if string(field.KeyTag) != keyTag.String() {
-		t.Fatalf("got key tag %x, want %x", field.KeyTag, keyTag.Bytes())
-	}
-
-	valueTag, err := pdk.TagEncode(2, WireTypeI32)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if string(field.ValueTag) != valueTag.String() {
-		t.Fatalf("got value tag %x, want %x", field.ValueTag, valueTag.Bytes())
+	if string(field.ValueTag) != string(valueTag) {
+		t.Fatalf("got value tag %x, want %x", field.ValueTag, valueTag)
 	}
 }
 
@@ -792,13 +780,10 @@ func TestNewFieldSliceOverridesWireType(t *testing.T) {
 
 	field := newField(reflect.TypeOf(Example{}).Field(0))
 
-	want, err := pdk.TagEncode(20, WireTypeLen)
-	if err != nil {
-		t.Fatal(err)
-	}
+	want := pdk.AppendTag(nil, 20, pdk.WireTypeLen)
 
-	if string(field.Tag) != want.String() {
-		t.Fatalf("got tag %x, want %x", field.Tag, want.Bytes())
+	if string(field.Tag) != string(want) {
+		t.Fatalf("got tag %x, want %x", field.Tag, want)
 	}
 }
 

@@ -1,9 +1,9 @@
 // Package pdk contains the functions for encoding and decoding single values.
 //
-// Functions whose names end in Encode return a buffer from the memory package,
-// which can be passed to memory.Dealloc when it is no longer needed. Those with
-// Inline in their name append to an existing buffer instead. Functions for
-// decoding read from the front of a buffer.
+// Functions whose names start with Append add an encoded value to the end of a slice.
+// Those that start with Read take a value from the front of a slice, and return the
+// remaining data. There is one function for each operation, and all codecs and
+// generated code use it.
 package pdk
 
 // WireType determines how a value is encoded.
@@ -31,3 +31,12 @@ const (
 	// WireTypeVarint.
 	WireTypeZigzag WireType = 8
 )
+
+// Encoded returns the wire type that is used in tags. Zigzag numbers are encoded as
+// varints.
+func (w WireType) Encoded() WireType {
+	if w == WireTypeZigzag {
+		return WireTypeVarint
+	}
+	return w
+}

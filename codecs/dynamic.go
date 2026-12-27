@@ -1,9 +1,9 @@
 package codecs
 
 import (
-	"encoding/binary"
 	"fmt"
 	"maps"
+	"math"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -23,39 +23,29 @@ type (
 
 	// message encodes and decodes a struct type.
 	message struct {
-		fields  []field
-		numbers map[int]int
+		metadata.Layout
+		fields []field
 	}
 
 	// field encodes and decodes a field of a struct type. The functions for encoding
 	// also write the tag, and those for decoding expect that it was already read.
 	field struct {
-		index    int
-		number   int
-		wireType pdk.WireType
-		packable bool
-		encode   func(out []byte, v reflect.Value, depth int) ([]byte, error)
-		decode   func(data []byte, wireType pdk.WireType, v reflect.Value, reset bool, depth int) ([]byte, error)
+		index  int
+		encode func(out []byte, v reflect.Value, depth int) ([]byte, error)
+		decode func(data []byte, wireType pdk.WireType, v reflect.Value, reset bool, depth int) ([]byte, error)
 	}
 
-	// value encodes and decodes a single value without its tag. If reset is set, the
+	// value encodes and decodes a single value without its tag. The functions for decoding
+	// have the same form as the ones of a field, so that a field can use them directly. If reset is set, the
 	// target holds an old value that must be replaced completely.
 	value struct {
 		wireType pdk.WireType
-		encode   func(out []byte, v reflect.Value, depth int) ([]byte, error)
-		decode   func(data []byte, v reflect.Value, reset bool, depth int) ([]byte, error)
+		// merges is set if decoding adds to the old value instead of replacing it.
+		merges bool
+		encode func(out []byte, v reflect.Value, depth int) ([]byte, error)
+		decode func(data []byte, wireType pdk.WireType, v reflect.Value, reset bool, depth int) ([]byte, error)
 	}
 )
-
-// _buffers holds buffers for encoding.
-var _buffers = sync.Pool{
-	New: func() any {
-		return new([]byte)
-	},
-}
-
-// maxPooledSize is the capacity up to which a buffer is kept for later messages.
-const maxPooledSize = 1 << 20
 
 // NewDynamic returns a Dynamic without registered types.
 func NewDynamic() *Dynamic {
@@ -89,17 +79,7 @@ func (d *Dynamic) Marshal(v any) ([]byte, error) {
 
 	buffer := _buffers.Get().(*[]byte)
 	out, err := m.encode((*buffer)[:0], val, 0)
-	if err != nil {
-		_buffers.Put(buffer)
-		return nil, err
-	}
-	res := make([]byte, len(out))
-	copy(res, out)
-	if cap(out) <= maxPooledSize {
-		*buffer = out
-	}
-	_buffers.Put(buffer)
-	return res, nil
+	return release(buffer, out, err)
 }
 
 // Unmarshal decodes data to v, which must be a pointer to a registered struct.
@@ -148,7 +128,7 @@ func addMessage(types map[reflect.Type]*message, t reflect.Type) *message {
 	if m, ok := types[t]; ok {
 		return m
 	}
-	m := &message{numbers: make(map[int]int)}
+	m := &message{}
 	types[t] = m
 
 	for _, f := range metadata.CaptureType(t).Fields {
@@ -156,10 +136,9 @@ func addMessage(types map[reflect.Type]*message, t reflect.Type) *message {
 		if !structField.IsExported() {
 			continue
 		}
-		out := newField(types, structField.Type, f)
+		out, form := newField(types, structField.Type, f)
 		out.index = f.FieldIndex[0]
-		out.number = f.Tags.Protobuf.FieldNum
-		m.numbers[out.number] = len(m.fields)
+		m.Add(f.Tags.Protobuf.FieldNum, form)
 		m.fields = append(m.fields, out)
 	}
 
@@ -206,20 +185,12 @@ func (m *message) decode(data []byte, v reflect.Value, reset bool, depth int) er
 
 	next := 0
 	for len(data) != 0 {
-		number, wireType, rest, err := readTag(data)
+		i, wireType, rest, err := m.Find(data, next)
 		if err != nil {
 			return err
 		}
-
-		// Fields are usually in order, so the search can start with the next one.
-		i, ok := next, true
-		if i >= len(m.fields) || m.fields[i].number != number {
-			i, ok = m.numbers[number]
-		}
-		if !ok || !m.fields[i].accepts(wireType) {
-			if data, err = skipValue(rest, number, wireType); err != nil {
-				return err
-			}
+		if i < 0 {
+			data = rest
 			continue
 		}
 		next = i + 1
@@ -242,25 +213,20 @@ func (m *message) decode(data []byte, v reflect.Value, reset bool, depth int) er
 	return nil
 }
 
-// accepts returns whether the field can be decoded from a value with the given
-// wire type. Lists of numbers can be packed or not.
-func (f *field) accepts(wireType pdk.WireType) bool {
-	return wireType == f.wireType || f.packable && wireType == pdk.WireTypeLen
-}
-
-// newField returns the functions for a field of type t.
-func newField(types map[reflect.Type]*message, t reflect.Type, f *metadata.Field) field {
+// newField returns the functions for a field of type t, and how it is encoded.
+func newField(types map[reflect.Type]*message, t reflect.Type, f *metadata.Field) (field, metadata.Form) {
 	tags := f.Tags
+	number := int32(tags.Protobuf.FieldNum)
 	switch {
 	case t.Kind() == reflect.Map:
 		{
-			return newMap(newTag(tags.Protobuf.FieldNum, pdk.WireTypeLen), t,
+			return newMap(pdk.AppendTag(nil, number, pdk.WireTypeLen), t,
 				newValue(types, t.Key(), tags.MapKey), newValue(types, t.Elem(), tags.MapValue))
 		}
 	case (t.Kind() == reflect.Slice || t.Kind() == reflect.Array) && t.Elem().Kind() != reflect.Uint8:
 		{
 			item := newValue(types, t.Elem(), tags.Protobuf.WireType)
-			tag := newTag(tags.Protobuf.FieldNum, pdk.WireTypeLen)
+			tag := pdk.AppendTag(nil, number, pdk.WireTypeLen)
 			if item.wireType != pdk.WireTypeLen {
 				return newPackedList(tag, item)
 			}
@@ -269,24 +235,19 @@ func newField(types map[reflect.Type]*message, t reflect.Type, f *metadata.Field
 	}
 
 	val := newValue(types, t, tags.Protobuf.WireType)
-	tag := newTag(tags.Protobuf.FieldNum, val.wireType)
+	tag := pdk.AppendTag(nil, number, val.wireType)
 	return field{
-		wireType: val.wireType,
 		encode: func(out []byte, v reflect.Value, depth int) ([]byte, error) {
 			return val.encode(append(out, tag...), v, depth)
 		},
-		decode: func(data []byte, _ pdk.WireType, v reflect.Value, reset bool, depth int) ([]byte, error) {
-			return val.decode(data, v, reset, depth)
-		},
-	}
+		decode: val.decode,
+	}, metadata.Form{Tag: tag, WireType: val.wireType}
 }
 
 // newPackedList returns the functions for a list of numbers, which are written one
-// after the other behind a single tag.
-func newPackedList(tag []byte, item value) field {
+// after the other behind a single tag, and how it is encoded.
+func newPackedList(tag []byte, item value) (field, metadata.Form) {
 	return field{
-		wireType: item.wireType,
-		packable: true,
 		encode: func(out []byte, v reflect.Value, depth int) ([]byte, error) {
 			n := v.Len()
 			if n == 0 {
@@ -301,23 +262,24 @@ func newPackedList(tag []byte, item value) field {
 					return nil, err
 				}
 			}
-			return appendLength(out, start), nil
+			return pdk.AppendLength(out, start), nil
 		},
 		decode: func(data []byte, wireType pdk.WireType, v reflect.Value, reset bool, depth int) ([]byte, error) {
 			values, n := data, 1
 			var err error
 			if wireType == pdk.WireTypeLen {
-				if values, data, err = readBytes(data); err != nil {
+				if values, data, err = pdk.ReadBytes(data); err != nil {
 					return nil, err
 				}
-				n = countPacked(item.wireType, values)
+				n = pdk.CountPacked(item.wireType, values)
 			}
-			start, err := prepareList(v, n, reset)
+			start, err := prepareList(v, n, reset, item.merges)
 			if err != nil {
 				return nil, err
 			}
 			for i := range n {
-				if values, err = item.decode(values, v.Index(start+i), false, depth); err != nil {
+				if values, err = item.decode(values, item.wireType, v.Index(start+i), false, depth); err != nil {
+					dropItems(v, start+i)
 					return nil, err
 				}
 			}
@@ -326,13 +288,12 @@ func newPackedList(tag []byte, item value) field {
 			}
 			return data, nil
 		},
-	}
+	}, metadata.Form{Tag: tag, WireType: item.wireType, Packable: true}
 }
 
-// newList returns the functions for a list whose items have a tag each.
-func newList(tag []byte, item value) field {
+// newList returns the functions for a list whose items have a tag each, and how it is encoded.
+func newList(tag []byte, item value) (field, metadata.Form) {
 	return field{
-		wireType: pdk.WireTypeLen,
 		encode: func(out []byte, v reflect.Value, depth int) ([]byte, error) {
 			var err error
 			for i := range v.Len() {
@@ -344,7 +305,7 @@ func newList(tag []byte, item value) field {
 		},
 		decode: func(data []byte, _ pdk.WireType, v reflect.Value, reset bool, depth int) ([]byte, error) {
 			n := pdk.CountEntries(tag, data)
-			start, err := prepareList(v, n, reset)
+			start, err := prepareList(v, n, reset, item.merges)
 			if err != nil {
 				return nil, err
 			}
@@ -352,18 +313,19 @@ func newList(tag []byte, item value) field {
 				if i != 0 {
 					data = data[len(tag):]
 				}
-				if data, err = item.decode(data, v.Index(start+i), false, depth); err != nil {
+				if data, err = item.decode(data, item.wireType, v.Index(start+i), false, depth); err != nil {
+					dropItems(v, start+i)
 					return nil, err
 				}
 			}
 			return data, nil
 		},
-	}
+	}, metadata.Form{Tag: tag, WireType: pdk.WireTypeLen}
 }
 
 // prepareList makes room for n more items and returns the index of the first one.
-// An array is always filled from the start.
-func prepareList(v reflect.Value, n int, reset bool) (int, error) {
+// An array is always filled from the start. If clear is set, the items are zero.
+func prepareList(v reflect.Value, n int, reset bool, clear bool) (int, error) {
 	if v.Kind() == reflect.Array {
 		if n > v.Len() {
 			return 0, fmt.Errorf("%d items do not fit in %s", n, v.Type())
@@ -375,18 +337,25 @@ func prepareList(v reflect.Value, n int, reset bool) (int, error) {
 		v.SetLen(0)
 	}
 	start := v.Len()
-	extend(v, n)
+	extend(v, n, clear)
 	return start, nil
 }
 
-// newMap returns the functions for a map. Each entry is a message with the key as
+// dropItems removes the items from n on. They have not been decoded, so they can hold
+// values that were in use before.
+func dropItems(v reflect.Value, n int) {
+	if v.Kind() == reflect.Slice {
+		v.SetLen(n)
+	}
+}
+
+// newMap returns the functions for a map, and how it is encoded. Each entry is a message with the key as
 // field 1 and the value as field 2.
-func newMap(tag []byte, t reflect.Type, key value, val value) field {
-	keyTag, valueTag := newTag(1, key.wireType), newTag(2, val.wireType)
+func newMap(tag []byte, t reflect.Type, key value, val value) (field, metadata.Form) {
+	keyTag, valueTag := pdk.AppendTag(nil, 1, key.wireType), pdk.AppendTag(nil, 2, val.wireType)
 	keyType, valueType := t.Key(), t.Elem()
 
 	return field{
-		wireType: pdk.WireTypeLen,
 		encode: func(out []byte, v reflect.Value, depth int) ([]byte, error) {
 			if v.Len() == 0 {
 				return out, nil
@@ -405,7 +374,7 @@ func newMap(tag []byte, t reflect.Type, key value, val value) field {
 				if out, err = val.encode(append(out, valueTag...), e, depth); err != nil {
 					return nil, err
 				}
-				out = appendLength(out, start)
+				out = pdk.AppendLength(out, start)
 			}
 			return out, nil
 		},
@@ -421,7 +390,7 @@ func newMap(tag []byte, t reflect.Type, key value, val value) field {
 					k.SetZero()
 					e.SetZero()
 				}
-				entry, rest, err := readBytes(data)
+				entry, rest, err := pdk.ReadBytes(data)
 				if err != nil {
 					return nil, err
 				}
@@ -433,7 +402,7 @@ func newMap(tag []byte, t reflect.Type, key value, val value) field {
 			}
 			return data, nil
 		},
-	}
+	}, metadata.Form{Tag: tag, WireType: pdk.WireTypeLen}
 }
 
 // decodeEntry reads the key and the value of a map entry. They can be missing or
@@ -441,23 +410,23 @@ func newMap(tag []byte, t reflect.Type, key value, val value) field {
 func decodeEntry(entry []byte, key value, val value, k reflect.Value, e reflect.Value, depth int) error {
 	hasValue := false
 	for len(entry) != 0 {
-		number, wireType, rest, err := readTag(entry)
+		number, wireType, rest, err := pdk.ReadTag(entry)
 		if err != nil {
 			return err
 		}
 		switch {
 		case number == 1 && wireType == key.wireType:
 			{
-				entry, err = key.decode(rest, k, false, depth)
+				entry, err = key.decode(rest, wireType, k, false, depth)
 			}
 		case number == 2 && wireType == val.wireType:
 			{
-				entry, err = val.decode(rest, e, false, depth)
+				entry, err = val.decode(rest, wireType, e, false, depth)
 				hasValue = true
 			}
 		default:
 			{
-				entry, err = skipValue(rest, number, wireType)
+				entry, err = pdk.SkipValue(rest, number, wireType)
 			}
 		}
 		if err != nil {
@@ -487,13 +456,10 @@ func newValue(types map[reflect.Type]*message, t reflect.Type, format pdk.WireTy
 			return value{
 				wireType: pdk.WireTypeVarint,
 				encode: func(out []byte, v reflect.Value, _ int) ([]byte, error) {
-					if v.Bool() {
-						return append(out, 1), nil
-					}
-					return append(out, 0), nil
+					return pdk.AppendBool(out, v.Bool()), nil
 				},
-				decode: func(data []byte, v reflect.Value, _ bool, _ int) ([]byte, error) {
-					bits, rest, err := readUvarint(data)
+				decode: func(data []byte, _ pdk.WireType, v reflect.Value, _ bool, _ int) ([]byte, error) {
+					bits, rest, err := pdk.ReadUvarint(data)
 					if err != nil {
 						return nil, err
 					}
@@ -505,33 +471,33 @@ func newValue(types map[reflect.Type]*message, t reflect.Type, format pdk.WireTy
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		{
 			format = numberFormat(format)
-			wireType := encodedType(format)
+			wireType := format.Encoded()
 			mask := signedMask(format, t.Kind())
 			return value{
 				wireType: wireType,
 				encode: func(out []byte, v reflect.Value, _ int) ([]byte, error) {
-					return appendNumber(out, wireType, fromSigned(format, v.Int())), nil
+					return pdk.AppendNumber(out, wireType, pdk.FromSigned(format, v.Int())), nil
 				},
-				decode: func(data []byte, v reflect.Value, _ bool, _ int) ([]byte, error) {
-					bits, rest, err := readNumber(wireType, data)
+				decode: func(data []byte, _ pdk.WireType, v reflect.Value, _ bool, _ int) ([]byte, error) {
+					bits, rest, err := pdk.ReadNumber(wireType, data)
 					if err != nil {
 						return nil, err
 					}
-					v.SetInt(toSigned(format, bits&mask))
+					v.SetInt(pdk.ToSigned(format, bits&mask))
 					return rest, nil
 				},
 			}
 		}
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		{
-			wireType := encodedType(numberFormat(format))
+			wireType := numberFormat(format).Encoded()
 			return value{
 				wireType: wireType,
 				encode: func(out []byte, v reflect.Value, _ int) ([]byte, error) {
-					return appendNumber(out, wireType, v.Uint()), nil
+					return pdk.AppendNumber(out, wireType, v.Uint()), nil
 				},
-				decode: func(data []byte, v reflect.Value, _ bool, _ int) ([]byte, error) {
-					bits, rest, err := readNumber(wireType, data)
+				decode: func(data []byte, _ pdk.WireType, v reflect.Value, _ bool, _ int) ([]byte, error) {
+					bits, rest, err := pdk.ReadNumber(wireType, data)
 					if err != nil {
 						return nil, err
 					}
@@ -545,10 +511,10 @@ func newValue(types map[reflect.Type]*message, t reflect.Type, format pdk.WireTy
 			return value{
 				wireType: pdk.WireTypeI32,
 				encode: func(out []byte, v reflect.Value, _ int) ([]byte, error) {
-					return appendFloat32(out, float32(v.Float())), nil
+					return pdk.AppendFloat32(out, float32(v.Float())), nil
 				},
-				decode: func(data []byte, v reflect.Value, _ bool, _ int) ([]byte, error) {
-					f, rest, err := readFloat32(data)
+				decode: func(data []byte, _ pdk.WireType, v reflect.Value, _ bool, _ int) ([]byte, error) {
+					f, rest, err := pdk.ReadFloat32(data)
 					if err != nil {
 						return nil, err
 					}
@@ -562,10 +528,10 @@ func newValue(types map[reflect.Type]*message, t reflect.Type, format pdk.WireTy
 			return value{
 				wireType: pdk.WireTypeI64,
 				encode: func(out []byte, v reflect.Value, _ int) ([]byte, error) {
-					return appendFloat64(out, v.Float()), nil
+					return pdk.AppendFloat64(out, v.Float()), nil
 				},
-				decode: func(data []byte, v reflect.Value, _ bool, _ int) ([]byte, error) {
-					f, rest, err := readFloat64(data)
+				decode: func(data []byte, _ pdk.WireType, v reflect.Value, _ bool, _ int) ([]byte, error) {
+					f, rest, err := pdk.ReadFloat64(data)
 					if err != nil {
 						return nil, err
 					}
@@ -580,10 +546,10 @@ func newValue(types map[reflect.Type]*message, t reflect.Type, format pdk.WireTy
 				wireType: pdk.WireTypeLen,
 				encode: func(out []byte, v reflect.Value, _ int) ([]byte, error) {
 					s := v.String()
-					return append(binary.AppendUvarint(out, uint64(len(s))), s...), nil
+					return pdk.AppendBytes(out, s), nil
 				},
-				decode: func(data []byte, v reflect.Value, _ bool, _ int) ([]byte, error) {
-					content, rest, err := readBytes(data)
+				decode: func(data []byte, _ pdk.WireType, v reflect.Value, _ bool, _ int) ([]byte, error) {
+					content, rest, err := pdk.ReadBytes(data)
 					if err != nil {
 						return nil, err
 					}
@@ -605,7 +571,7 @@ func newValue(types map[reflect.Type]*message, t reflect.Type, format pdk.WireTy
 		encode: func([]byte, reflect.Value, int) ([]byte, error) {
 			return nil, fmt.Errorf("type %s is not supported", t)
 		},
-		decode: func([]byte, reflect.Value, bool, int) ([]byte, error) {
+		decode: func([]byte, pdk.WireType, reflect.Value, bool, int) ([]byte, error) {
 			return nil, fmt.Errorf("type %s is not supported", t)
 		},
 	}
@@ -617,7 +583,7 @@ func newBytes(t reflect.Type) value {
 		wireType: pdk.WireTypeLen,
 		encode: func(out []byte, v reflect.Value, _ int) ([]byte, error) {
 			n := v.Len()
-			out = binary.AppendUvarint(out, uint64(n))
+			out = pdk.AppendUvarint(out, uint64(n))
 			if v.Kind() == reflect.Slice {
 				return append(out, v.Bytes()...), nil
 			}
@@ -626,8 +592,8 @@ func newBytes(t reflect.Type) value {
 			}
 			return out, nil
 		},
-		decode: func(data []byte, v reflect.Value, _ bool, _ int) ([]byte, error) {
-			content, rest, err := readBytes(data)
+		decode: func(data []byte, _ pdk.WireType, v reflect.Value, _ bool, _ int) ([]byte, error) {
+			content, rest, err := pdk.ReadBytes(data)
 			if err != nil {
 				return nil, err
 			}
@@ -651,18 +617,19 @@ func newPointer(t reflect.Type, elem value) value {
 	zero := reflect.Zero(t.Elem())
 	return value{
 		wireType: elem.wireType,
+		merges:   true,
 		encode: func(out []byte, v reflect.Value, depth int) ([]byte, error) {
 			if v.IsNil() {
 				return elem.encode(out, zero, depth)
 			}
 			return elem.encode(out, v.Elem(), depth)
 		},
-		decode: func(data []byte, v reflect.Value, reset bool, depth int) ([]byte, error) {
+		decode: func(data []byte, wireType pdk.WireType, v reflect.Value, reset bool, depth int) ([]byte, error) {
 			if v.IsNil() {
 				v.Set(reflect.New(t.Elem()))
 				reset = false
 			}
-			return elem.decode(data, v.Elem(), reset, depth)
+			return elem.decode(data, wireType, v.Elem(), reset, depth)
 		},
 	}
 }
@@ -671,16 +638,17 @@ func newPointer(t reflect.Type, elem value) value {
 func newNested(m *message) value {
 	return value{
 		wireType: pdk.WireTypeLen,
+		merges:   true,
 		encode: func(out []byte, v reflect.Value, depth int) ([]byte, error) {
 			start := len(out)
 			out, err := m.encode(append(out, 0), v, depth+1)
 			if err != nil {
 				return nil, err
 			}
-			return appendLength(out, start), nil
+			return pdk.AppendLength(out, start), nil
 		},
-		decode: func(data []byte, v reflect.Value, reset bool, depth int) ([]byte, error) {
-			content, rest, err := readBytes(data)
+		decode: func(data []byte, _ pdk.WireType, v reflect.Value, reset bool, depth int) ([]byte, error) {
+			content, rest, err := pdk.ReadBytes(data)
 			if err != nil {
 				return nil, err
 			}
@@ -701,7 +669,11 @@ func numberFormat(format pdk.WireType) pdk.WireType {
 	return pdk.WireTypeVarint
 }
 
-// newTag returns an encoded tag.
-func newTag(number int, wireType pdk.WireType) []byte {
-	return binary.AppendUvarint(nil, uint64(number)<<3|uint64(wireType))
+// signedMask returns the bits that are used of a number of the given kind. Zigzag
+// numbers must be cut to their size before they are converted.
+func signedMask(wireType pdk.WireType, kind reflect.Kind) uint64 {
+	if wireType == pdk.WireTypeZigzag && kind == reflect.Int32 {
+		return math.MaxUint32
+	}
+	return math.MaxUint64
 }

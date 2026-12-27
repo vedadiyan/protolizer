@@ -9,7 +9,6 @@ import (
 
 	"github.com/vedadiyan/protolizer/metadata"
 	"github.com/vedadiyan/protolizer/pdk"
-	"google.golang.org/protobuf/encoding/protowire"
 )
 
 type (
@@ -52,40 +51,34 @@ func (x *wireStatic) IsZero(f *metadata.Field) bool {
 	return x.Numbers == nil
 }
 
-func (x *wireStatic) Encode(f *metadata.Field, buffer *bytes.Buffer) error {
+func (x *wireStatic) Encode(f *metadata.Field, out []byte, _ int) ([]byte, error) {
 	if f.Tags.Protobuf.FieldNum == 1 {
-		pdk.BytesInlineEncode(x.Data, buffer)
-		return nil
+		return pdk.AppendBytes(out, x.Data), nil
 	}
 	if len(x.Numbers) == 0 {
-		return nil
+		return out, nil
 	}
-	var packed bytes.Buffer
+	start := len(out)
+	out = append(out, 0)
 	for _, n := range x.Numbers {
-		pdk.SignedNumberInlineEncoder(n, f.Tags.Protobuf.WireType, &packed)
+		out = pdk.AppendNumber(out, f.Tags.Protobuf.WireType, uint64(n))
 	}
-	pdk.BufferInlineEncode(&packed, buffer)
-	return nil
+	return pdk.AppendLength(out, start), nil
 }
 
-func (x *wireStatic) Decode(f *metadata.Field, buffer *bytes.Buffer) error {
-	data, err := pdk.BytesDecode(buffer)
-	if err != nil {
-		return err
-	}
+func (x *wireStatic) Decode(f *metadata.Field, data []byte, _ int) (rest []byte, err error) {
 	if f.Tags.Protobuf.FieldNum == 1 {
-		x.Data = data
-		return nil
+		x.Data, rest, err = pdk.ReadBytes(data)
+		return rest, err
 	}
-	packed := bytes.NewBuffer(data)
-	for packed.Len() != 0 {
-		n, err := pdk.SignedNumberDecoder(f.Tags.Protobuf.WireType, packed)
-		if err != nil {
-			return err
+	for len(data) != 0 {
+		var n uint64
+		if n, data, err = pdk.ReadNumber(f.Tags.Protobuf.WireType, data); err != nil {
+			return nil, err
 		}
-		x.Numbers = append(x.Numbers, n)
+		x.Numbers = append(x.Numbers, int64(n))
 	}
-	return nil
+	return nil, nil
 }
 
 func init() {
@@ -99,13 +92,13 @@ func newWireCodec() *Dynamic {
 }
 
 // wireVarint appends a varint field.
-func wireVarint(b []byte, field protowire.Number, v uint64) []byte {
-	return protowire.AppendVarint(protowire.AppendTag(b, field, protowire.VarintType), v)
+func wireVarint(b []byte, field int32, v uint64) []byte {
+	return pdk.AppendUvarint(pdk.AppendTag(b, field, pdk.WireTypeVarint), v)
 }
 
 // wireBytes appends a length-prefixed field.
-func wireBytes(b []byte, field protowire.Number, v []byte) []byte {
-	return protowire.AppendBytes(protowire.AppendTag(b, field, protowire.BytesType), v)
+func wireBytes(b []byte, field int32, v []byte) []byte {
+	return pdk.AppendBytes(pdk.AppendTag(b, field, pdk.WireTypeLen), v)
 }
 
 func TestWireFormat(t *testing.T) {
@@ -126,7 +119,7 @@ func TestWireFormat(t *testing.T) {
 		},
 		{
 			name:  "zigzag number",
-			input: wireVarint(nil, 2, protowire.EncodeZigZag(-5)),
+			input: wireVarint(nil, 2, pdk.ToZigzag(-5)),
 			want:  wireMessage{Zigzag: -5},
 		},
 		{
@@ -136,7 +129,7 @@ func TestWireFormat(t *testing.T) {
 		},
 		{
 			name:  "unknown group is skipped",
-			input: wireVarint(protowire.AppendTag(wireVarint(protowire.AppendTag(nil, 90, protowire.StartGroupType), 1, 3), 90, protowire.EndGroupType), 1, 5),
+			input: wireVarint(pdk.AppendTag(wireVarint(pdk.AppendTag(nil, 90, pdk.WireTypeSGroup), 1, 3), 90, pdk.WireTypeEGroup), 1, 5),
 			want:  wireMessage{Number: 5},
 		},
 		{
@@ -166,7 +159,7 @@ func TestWireFormat(t *testing.T) {
 		},
 		{
 			name:  "map of fixed numbers",
-			input: wireBytes(nil, 9, protowire.AppendFixed64(protowire.AppendTag(bytes.Clone(key), 2, protowire.Fixed64Type), 9)),
+			input: wireBytes(nil, 9, pdk.AppendFixed64(pdk.AppendTag(bytes.Clone(key), 2, pdk.WireTypeI64), 9)),
 			want:  wireMessage{Fixed: map[string]uint64{"k": 9}},
 		},
 		{
@@ -356,12 +349,12 @@ func (x *wireDefault) Type() metadata.Type {
 
 func (x *wireDefault) IsZero(f *metadata.Field) bool { return (*wireStatic)(x).IsZero(f) }
 
-func (x *wireDefault) Encode(f *metadata.Field, buffer *bytes.Buffer) error {
-	return (*wireStatic)(x).Encode(f, buffer)
+func (x *wireDefault) Encode(f *metadata.Field, out []byte, depth int) ([]byte, error) {
+	return (*wireStatic)(x).Encode(f, out, depth)
 }
 
-func (x *wireDefault) Decode(f *metadata.Field, buffer *bytes.Buffer) error {
-	return (*wireStatic)(x).Decode(f, buffer)
+func (x *wireDefault) Decode(f *metadata.Field, data []byte, depth int) ([]byte, error) {
+	return (*wireStatic)(x).Decode(f, data, depth)
 }
 
 func TestWireStaticDefaults(t *testing.T) {

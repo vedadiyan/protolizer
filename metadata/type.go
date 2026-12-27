@@ -3,7 +3,6 @@
 package metadata
 
 import (
-	"bytes"
 	"fmt"
 	"maps"
 	"reflect"
@@ -13,7 +12,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	aloc "github.com/vedadiyan/protolizer/memory"
 	"github.com/vedadiyan/protolizer/pdk"
 	"github.com/vedadiyan/protolizer/util"
 )
@@ -92,15 +90,19 @@ type (
 		// FieldsIndexer maps field numbers to fields.
 		FieldsIndexer map[int]*Field `protobuf:"bytes,3,rep,name=fields_indexer,proto3" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 
-		pointer   reflect.Type
-		plain     bool
-		recursive bool
+		pointer reflect.Type
+		plain   bool
+		lists   []int
+		others  []int
+		layout  Layout
 	}
 
-	// registry holds the registered types by their name and by their Go type.
+	// registry holds the registered types by their name and by their Go type. Generated code
+	// asks for a name for every message, so slots gives a fast answer for most of them.
 	registry struct {
 		names map[string]*Type
 		types map[reflect.Type]*Type
+		slots [slotCount]*Type
 	}
 
 	// Module is a set of message types.
@@ -110,22 +112,8 @@ type (
 	}
 )
 
-const (
-	// WireTypeVarint is the same as pdk.WireTypeVarint.
-	WireTypeVarint pdk.WireType = 0
-	// WireTypeI64 is the same as pdk.WireTypeI64.
-	WireTypeI64 pdk.WireType = 1
-	// WireTypeLen is the same as pdk.WireTypeLen.
-	WireTypeLen pdk.WireType = 2
-	// WireTypeSGroup is the same as pdk.WireTypeSGroup.
-	WireTypeSGroup pdk.WireType = 3
-	// WireTypeEGroup is the same as pdk.WireTypeEGroup.
-	WireTypeEGroup pdk.WireType = 4
-	// WireTypeI32 is the same as pdk.WireTypeI32.
-	WireTypeI32 pdk.WireType = 5
-	// WireTypeZigzag is the same as pdk.WireTypeZigzag.
-	WireTypeZigzag pdk.WireType = 8
-)
+// slotCount is the number of slots of the registry.
+const slotCount = 64
 
 var (
 	// _registry holds the registered types. It is replaced as a whole, so that it
@@ -186,6 +174,11 @@ func registerType(t reflect.Type, name string) {
 		next.types = make(map[reflect.Type]*Type)
 	}
 	next.add(elemType, name)
+	for name, t := range next.names {
+		if i := slot(name); next.slots[i] == nil && t.Name == name {
+			next.slots[i] = t
+		}
+	}
 	_registry.Store(next)
 }
 
@@ -239,9 +232,25 @@ func newType(t reflect.Type, name string) *Type {
 	for _, i := range out.Fields {
 		out.FieldsIndexer[i.Tags.Protobuf.FieldNum] = i
 	}
+	for _, f := range out.Fields {
+		out.layout.Add(f.Tags.Protobuf.FieldNum, f.form())
+		i := f.FieldIndex[0]
+		switch {
+		case !t.Field(i).IsExported():
+			{
+			}
+		case f.Kind == reflect.Slice && !f.IsPointer && f.Index != reflect.Uint8:
+			{
+				out.lists = append(out.lists, i)
+			}
+		default:
+			{
+				out.others = append(out.others, i)
+			}
+		}
+	}
 	out.pointer = reflect.PointerTo(t)
 	out.plain = isPlain(t, out.Fields)
-	out.recursive = leadsTo(t, t, make(map[reflect.Type]bool))
 	return out
 }
 
@@ -253,38 +262,6 @@ func isPlain(t reflect.Type, fields []*Field) bool {
 		}
 	}
 	return t.NumField() == len(fields)
-}
-
-// leadsTo returns whether a value of type from can contain a value of type to in
-// one of its fields. Types that were already visited are not considered again.
-func leadsTo(from reflect.Type, to reflect.Type, visited map[reflect.Type]bool) bool {
-	switch from.Kind() {
-	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
-		{
-			return from.Elem() == to || leadsTo(from.Elem(), to, visited)
-		}
-	case reflect.Struct:
-		{
-			if visited[from] {
-				return false
-			}
-			visited[from] = true
-			for i := range from.NumField() {
-				field := from.Field(i).Type
-				if field == to || leadsTo(field, to, visited) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-// IsRecursive returns whether a message of this type can contain another one of
-// the same type. It is always true for a description that was not created from a Go
-// type.
-func (t *Type) IsRecursive() bool {
-	return t.recursive || t.pointer == nil
 }
 
 // IsPointer returns whether pointer is the pointer to the Go type that is described. It
@@ -301,6 +278,19 @@ func (t *Type) MessageOf(f *Field) *Type {
 		return nil
 	}
 	return CaptureType(util.GetElemenType(t.pointer.Elem().FieldByIndex(f.FieldIndex).Type))
+}
+
+// Layout finds the fields of the message in encoded data. The indexes are those of Fields. It
+// is empty for a description that was not created from a Go type.
+func (t *Type) Layout() *Layout {
+	return &t.layout
+}
+
+// Indexes returns the indexes in the Go type of the fields that are lists, and of all
+// others. Fields that are not exported are left out. Both are empty for a description that
+// was not created from a Go type.
+func (t *Type) Indexes() (lists []int, others []int) {
+	return t.lists, t.others
 }
 
 // IsPlain returns whether the type has only fields of the message, and no lists.
@@ -328,6 +318,15 @@ func ConcreteTypeName(t reflect.Type) string {
 	return t.String()
 }
 
+// slot returns the index of a name in the slots of the registry. Names with the same slot
+// are found in the map.
+func slot(name string) int {
+	if name == "" {
+		return 0
+	}
+	return (len(name)*31 + int(name[len(name)-1])*7 + int(name[len(name)/2])) % slotCount
+}
+
 // CaptureTypeFor returns the description of T, or nil if it is not registered.
 func CaptureTypeFor[T any]() *Type {
 	return CaptureType(reflect.TypeFor[T]())
@@ -344,7 +343,11 @@ func CaptureType(t reflect.Type) *Type {
 // CaptureTypeByName returns the description registered under typeName, or nil
 // if there is none.
 func CaptureTypeByName(typeName string) *Type {
-	return _registry.Load().names[typeName]
+	r := _registry.Load()
+	if out := r.slots[slot(typeName)]; out != nil && out.Name == typeName {
+		return out
+	}
+	return r.names[typeName]
 }
 
 // newField returns the description of a struct field.
@@ -392,31 +395,32 @@ func newField(f reflect.StructField) *Field {
 	if out.Tags.Protobuf == nil {
 		return out
 	}
-	w := encodedType(out.Tags.Protobuf.WireType)
+	w := out.Tags.Protobuf.WireType
 	if out.Kind == reflect.Slice || out.Kind == reflect.Array || out.Kind == reflect.Map {
-		w = WireTypeLen
+		w = pdk.WireTypeLen
 	}
-	tag, err := pdk.TagEncode(int32(out.Tags.Protobuf.FieldNum), w)
-	if err != nil {
-		panic(err)
-	}
-	out.Tag = bytes.Clone(tag.Bytes())
-	aloc.Dealloc(tag)
-
-	keyTag, err := pdk.TagEncode(int32(1), encodedType(out.Tags.MapKey))
-	if err != nil {
-		panic(err)
-	}
-	out.KeyTag = bytes.Clone(keyTag.Bytes())
-	aloc.Dealloc(keyTag)
-
-	valueTag, err := pdk.TagEncode(int32(2), encodedType(out.Tags.MapValue))
-	if err != nil {
-		panic(err)
-	}
-	out.ValueTag = bytes.Clone(valueTag.Bytes())
-	aloc.Dealloc(valueTag)
+	out.Tag = newTag(out.Tags.Protobuf.FieldNum, w)
+	out.KeyTag = newTag(1, out.Tags.MapKey)
+	out.ValueTag = newTag(2, out.Tags.MapValue)
 	return out
+}
+
+// newTag returns an encoded tag. It panics if the field number is not allowed.
+func newTag(number int, wireType pdk.WireType) []byte {
+	if number < 1 || number > pdk.MaxFieldNumber {
+		panic(fmt.Errorf("invalid field number: %d", number))
+	}
+	return pdk.AppendTag(nil, int32(number), wireType.Encoded())
+}
+
+// form returns how the field is encoded. The wire type of a list of numbers is the one of
+// its items.
+func (f *Field) form() Form {
+	wireType := f.Tags.Protobuf.WireType.Encoded()
+	if f.Kind == reflect.Slice && wireType != pdk.WireTypeLen {
+		return Form{Tag: f.Tag, WireType: wireType, Packable: true}
+	}
+	return Form{Tag: f.Tag, WireType: pdk.TagWireType(f.Tag[0])}
 }
 
 // newTags returns the content of the tags of a struct field.
@@ -435,46 +439,37 @@ func newTags(t reflect.StructTag) *Tags {
 	return out
 }
 
-// encodedType returns the wire type that is used in tags. Zigzag numbers are
-// encoded as varints.
-func encodedType(wireType pdk.WireType) pdk.WireType {
-	if wireType == WireTypeZigzag {
-		return WireTypeVarint
-	}
-	return wireType
-}
-
 // getWireType returns the wire type for its name in a protobuf tag. Unknown
 // names stand for a varint.
 func getWireType(str string) pdk.WireType {
 	switch str {
 	case "varint":
 		{
-			return WireTypeVarint
+			return pdk.WireTypeVarint
 		}
 	case "zigzag32", "zigzag64":
 		{
-			return WireTypeZigzag
+			return pdk.WireTypeZigzag
 		}
 	case "fixed64":
 		{
-			return WireTypeI64
+			return pdk.WireTypeI64
 		}
 	case "bytes", "string":
 		{
-			return WireTypeLen
+			return pdk.WireTypeLen
 		}
 	case "start_group":
 		{
-			return WireTypeSGroup
+			return pdk.WireTypeSGroup
 		}
 	case "end_group":
 		{
-			return WireTypeEGroup
+			return pdk.WireTypeEGroup
 		}
 	case "fixed32":
 		{
-			return WireTypeI32
+			return pdk.WireTypeI32
 		}
 	}
 	return 0

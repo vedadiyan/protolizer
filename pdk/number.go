@@ -1,97 +1,65 @@
 package pdk
 
-import (
-	"bytes"
-)
-
-// SignedNumberInlineEncoder appends a signed integer in the form given by its
-// wire type. Negative numbers need 10 bytes as a varint; use WireTypeZigzag for
-// fields that are often negative.
-func SignedNumberInlineEncoder(v int64, w WireType, buffer *bytes.Buffer) {
+// ReadNumber reads the bits of an integer in the form given by its wire type. It
+// returns them and the remaining data.
+func ReadNumber(w WireType, data []byte) (uint64, []byte, error) {
 	switch w {
 	case WireTypeI32:
 		{
-			Fixed32InlineEncode(int32(v), buffer)
+			bits, rest, err := ReadFixed32(data)
+			return uint64(bits), rest, err
 		}
 	case WireTypeI64:
 		{
-			Fixed64InlineEncode(v, buffer)
+			return ReadFixed64(data)
+		}
+	default:
+		{
+			return ReadUvarint(data)
+		}
+	}
+}
+
+// AppendNumber appends the bits of an integer in the form given by its wire type.
+func AppendNumber(out []byte, w WireType, bits uint64) []byte {
+	switch w {
+	case WireTypeI32:
+		{
+			return AppendFixed32(out, uint32(bits))
+		}
+	case WireTypeI64:
+		{
+			return AppendFixed64(out, bits)
+		}
+	default:
+		{
+			return AppendUvarint(out, bits)
+		}
+	}
+}
+
+// ToSigned returns the signed integer for the bits that ReadNumber has read.
+func ToSigned(w WireType, bits uint64) int64 {
+	switch w {
+	case WireTypeI32:
+		{
+			return int64(int32(bits))
 		}
 	case WireTypeZigzag:
 		{
-			ZigzagInlineEncode(v, buffer)
+			return FromZigzag(bits)
 		}
 	default:
 		{
-			UvarintInlineEncode(uint64(v), buffer)
+			return int64(bits)
 		}
 	}
 }
 
-// UnsignedNumberDecoder reads an unsigned integer in the form given by its wire
-// type.
-func UnsignedNumberDecoder(w WireType, bytes *bytes.Buffer) (uint64, error) {
-	switch w {
-	case WireTypeI32:
-		value, err := Fixed32Decode(bytes)
-		if err != nil {
-			return 0, err
-		}
-		return uint64(uint32(value)), nil
-
-	case WireTypeI64:
-		value, err := Fixed64Decode(bytes)
-		if err != nil {
-			return 0, err
-		}
-		return uint64(value), nil
-
-	default:
-		return UvarintDecode(bytes)
+// FromSigned returns the bits of a signed integer for AppendNumber.
+func FromSigned(w WireType, value int64) uint64 {
+	if w == WireTypeZigzag {
+		return ToZigzag(value)
 	}
-}
-
-// SignedNumberDecoder reads a signed integer in the form given by its wire type.
-func SignedNumberDecoder(w WireType, bytes *bytes.Buffer) (int64, error) {
-	switch w {
-	case WireTypeI32:
-		{
-			value, err := Fixed32Decode(bytes)
-			if err != nil {
-				return 0, err
-			}
-			return int64(value), nil
-		}
-	case WireTypeI64:
-		{
-			return Fixed64Decode(bytes)
-		}
-	case WireTypeZigzag:
-		{
-			return ZigzagDecode(bytes)
-		}
-	default:
-		{
-			return VarintDecode(bytes)
-		}
-	}
-}
-
-// UnsignedNumberInlineEncoder appends an unsigned integer in the form given by
-// its wire type.
-func UnsignedNumberInlineEncoder(v uint64, w WireType, buffer *bytes.Buffer) {
-	switch w {
-	case WireTypeI32:
-		{
-			Fixed32InlineEncode(int32(v), buffer)
-		}
-	case WireTypeI64:
-		{
-			Fixed64InlineEncode(int64(v), buffer)
-		}
-	default:
-		{
-			UvarintInlineEncode(v, buffer)
-		}
-	}
+	return uint64(value)
 }

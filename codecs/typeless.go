@@ -1,7 +1,6 @@
 package codecs
 
 import (
-	"encoding/binary"
 	"fmt"
 	"maps"
 	"math"
@@ -31,8 +30,8 @@ type (
 
 	// typelessMessage encodes and decodes a map.
 	typelessMessage struct {
-		fields  []typelessField
-		numbers map[int]int
+		metadata.Layout
+		fields []typelessField
 	}
 
 	// typelessReference leads to the message of a field. If it is not known when the
@@ -49,9 +48,6 @@ type (
 	// value that is zero is not the same as one that is missing.
 	typelessField struct {
 		name     string
-		number   int
-		wireType pdk.WireType
-		packable bool
 		presence bool
 		encode   func(out []byte, v reflect.Value, depth int) ([]byte, error)
 		decode   func(data []byte, wireType pdk.WireType, old any, depth int) (any, []byte, error)
@@ -94,17 +90,8 @@ func (tl *Typeless) Marshal(v map[string]any, t *metadata.Type) ([]byte, error) 
 	}
 
 	buffer := _buffers.Get().(*[]byte)
-	defer _buffers.Put(buffer)
 	out, err := m.encode((*buffer)[:0], v, 0)
-	if err != nil {
-		return nil, err
-	}
-	res := make([]byte, len(out))
-	copy(res, out)
-	if cap(out) <= maxPooledSize {
-		*buffer = out
-	}
-	return res, nil
+	return release(buffer, out, err)
 }
 
 // Unmarshal decodes data to a map[string]any from the Go names of the fields to
@@ -146,17 +133,16 @@ func (tl *Typeless) add(types *typelessTypes, t *metadata.Type) *typelessMessage
 	if m, ok := types.types[t]; ok {
 		return m
 	}
-	m := &typelessMessage{numbers: make(map[int]int)}
+	m := &typelessMessage{}
 	types.types[t] = m
 	if _, ok := types.names[t.Name]; !ok {
 		types.names[t.Name] = m
 	}
 	for _, f := range t.Fields {
-		field := newTypelessField(f, tl.newReference(types, t, f))
+		field, form := newTypelessField(f, tl.newReference(types, t, f))
 		field.name = f.Name
-		field.number = f.Tags.Protobuf.FieldNum
 		field.presence = f.IsPointer
-		m.numbers[field.number] = len(m.fields)
+		m.Add(f.Tags.Protobuf.FieldNum, form)
 		m.fields = append(m.fields, field)
 	}
 	return m
@@ -264,18 +250,12 @@ func (m *typelessMessage) decode(data []byte, out map[string]any, depth int) err
 	}
 	next := 0
 	for len(data) != 0 {
-		number, wireType, rest, err := readTag(data)
+		i, wireType, rest, err := m.Find(data, next)
 		if err != nil {
 			return err
 		}
-		i, ok := next, true
-		if i >= len(m.fields) || m.fields[i].number != number {
-			i, ok = m.numbers[number]
-		}
-		if !ok || !m.fields[i].accepts(wireType) {
-			if data, err = skipValue(rest, number, wireType); err != nil {
-				return err
-			}
+		if i < 0 {
+			data = rest
 			continue
 		}
 		next = i + 1
@@ -290,27 +270,21 @@ func (m *typelessMessage) decode(data []byte, out map[string]any, depth int) err
 	return nil
 }
 
-// accepts returns whether the field can be decoded from a value with the given
-// wire type. Lists of numbers can be packed or not.
-func (f *typelessField) accepts(wireType pdk.WireType) bool {
-	return wireType == f.wireType || f.packable && wireType == pdk.WireTypeLen
-}
-
-// newTypelessField returns the functions for a field. The reference leads to its
+// newTypelessField returns the functions for a field, and how it is encoded. The reference leads to its
 // message, if it has one.
-func newTypelessField(f *metadata.Field, ref *typelessReference) typelessField {
+func newTypelessField(f *metadata.Field, ref *typelessReference) (typelessField, metadata.Form) {
 	tags := f.Tags
-	number := tags.Protobuf.FieldNum
+	number := int32(tags.Protobuf.FieldNum)
 	switch {
 	case f.Kind == reflect.Map:
 		{
-			return newTypelessMap(newTag(number, pdk.WireTypeLen),
+			return newTypelessMap(pdk.AppendTag(nil, number, pdk.WireTypeLen),
 				newTypelessValue(f.Key, tags.MapKey, nil), newTypelessValue(f.Index, tags.MapValue, ref))
 		}
 	case (f.Kind == reflect.Slice || f.Kind == reflect.Array) && f.Index != reflect.Uint8:
 		{
 			item := newTypelessValue(f.Index, tags.Protobuf.WireType, ref)
-			tag := newTag(number, pdk.WireTypeLen)
+			tag := pdk.AppendTag(nil, number, pdk.WireTypeLen)
 			if item.wireType != pdk.WireTypeLen {
 				return newTypelessPackedList(tag, item)
 			}
@@ -319,23 +293,20 @@ func newTypelessField(f *metadata.Field, ref *typelessReference) typelessField {
 	}
 
 	val := newTypelessValue(f.Kind, tags.Protobuf.WireType, ref)
-	tag := newTag(number, val.wireType)
+	tag := pdk.AppendTag(nil, number, val.wireType)
 	return typelessField{
-		wireType: val.wireType,
 		encode: func(out []byte, v reflect.Value, depth int) ([]byte, error) {
 			return val.encode(append(out, tag...), v, depth)
 		},
 		decode: func(data []byte, _ pdk.WireType, old any, depth int) (any, []byte, error) {
 			return val.decode(data, old, depth)
 		},
-	}
+	}, metadata.Form{Tag: tag, WireType: val.wireType}
 }
 
-// newTypelessPackedList returns the functions for a list of numbers.
-func newTypelessPackedList(tag []byte, item typelessValue) typelessField {
+// newTypelessPackedList returns the functions for a list of numbers, and how it is encoded.
+func newTypelessPackedList(tag []byte, item typelessValue) (typelessField, metadata.Form) {
 	return typelessField{
-		wireType: item.wireType,
-		packable: true,
 		encode: func(out []byte, v reflect.Value, depth int) ([]byte, error) {
 			n, err := listLength(v)
 			if err != nil || n == 0 {
@@ -349,16 +320,16 @@ func newTypelessPackedList(tag []byte, item typelessValue) typelessField {
 					return nil, err
 				}
 			}
-			return appendLength(out, start), nil
+			return pdk.AppendLength(out, start), nil
 		},
 		decode: func(data []byte, wireType pdk.WireType, old any, depth int) (any, []byte, error) {
 			values, n := data, 1
 			var err error
 			if wireType == pdk.WireTypeLen {
-				if values, data, err = readBytes(data); err != nil {
+				if values, data, err = pdk.ReadBytes(data); err != nil {
 					return nil, nil, err
 				}
-				n = countPacked(item.wireType, values)
+				n = pdk.CountPacked(item.wireType, values)
 			}
 			out := growList(old, n)
 			for range n {
@@ -373,13 +344,12 @@ func newTypelessPackedList(tag []byte, item typelessValue) typelessField {
 			}
 			return out, data, nil
 		},
-	}
+	}, metadata.Form{Tag: tag, WireType: item.wireType, Packable: true}
 }
 
-// newTypelessList returns the functions for a list whose items have a tag each.
-func newTypelessList(tag []byte, item typelessValue) typelessField {
+// newTypelessList returns the functions for a list whose items have a tag each, and how it is encoded.
+func newTypelessList(tag []byte, item typelessValue) (typelessField, metadata.Form) {
 	return typelessField{
-		wireType: pdk.WireTypeLen,
 		encode: func(out []byte, v reflect.Value, depth int) ([]byte, error) {
 			n, err := listLength(v)
 			if err != nil {
@@ -408,14 +378,13 @@ func newTypelessList(tag []byte, item typelessValue) typelessField {
 			}
 			return out, data, nil
 		},
-	}
+	}, metadata.Form{Tag: tag, WireType: pdk.WireTypeLen}
 }
 
-// newTypelessMap returns the functions for a map.
-func newTypelessMap(tag []byte, key typelessValue, val typelessValue) typelessField {
-	keyTag, valueTag := newTag(1, key.wireType), newTag(2, val.wireType)
+// newTypelessMap returns the functions for a map, and how it is encoded.
+func newTypelessMap(tag []byte, key typelessValue, val typelessValue) (typelessField, metadata.Form) {
+	keyTag, valueTag := pdk.AppendTag(nil, 1, key.wireType), pdk.AppendTag(nil, 2, val.wireType)
 	return typelessField{
-		wireType: pdk.WireTypeLen,
 		encode: func(out []byte, v reflect.Value, depth int) ([]byte, error) {
 			if v.Kind() != reflect.Map {
 				return nil, fmt.Errorf("expected a map but got %s", v.Type())
@@ -431,7 +400,7 @@ func newTypelessMap(tag []byte, key typelessValue, val typelessValue) typelessFi
 				if out, err = val.encode(append(out, valueTag...), concrete(iter.Value()), depth); err != nil {
 					return nil, err
 				}
-				out = appendLength(out, start)
+				out = pdk.AppendLength(out, start)
 			}
 			return out, nil
 		},
@@ -445,7 +414,7 @@ func newTypelessMap(tag []byte, key typelessValue, val typelessValue) typelessFi
 				if i != 0 {
 					data = data[len(tag):]
 				}
-				entry, rest, err := readBytes(data)
+				entry, rest, err := pdk.ReadBytes(data)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -458,7 +427,7 @@ func newTypelessMap(tag []byte, key typelessValue, val typelessValue) typelessFi
 			}
 			return out, data, nil
 		},
-	}
+	}, metadata.Form{Tag: tag, WireType: pdk.WireTypeLen}
 }
 
 // decodeTypelessEntry returns the key and the value of a map entry. They can be
@@ -466,7 +435,7 @@ func newTypelessMap(tag []byte, key typelessValue, val typelessValue) typelessFi
 func decodeTypelessEntry(entry []byte, key typelessValue, val typelessValue, depth int) (any, any, error) {
 	k, v := key.zero, val.zero
 	for len(entry) != 0 {
-		number, wireType, rest, err := readTag(entry)
+		number, wireType, rest, err := pdk.ReadTag(entry)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -481,7 +450,7 @@ func decodeTypelessEntry(entry []byte, key typelessValue, val typelessValue, dep
 			}
 		default:
 			{
-				entry, err = skipValue(rest, number, wireType)
+				entry, err = pdk.SkipValue(rest, number, wireType)
 			}
 		}
 		if err != nil {
@@ -512,13 +481,10 @@ func newTypelessValue(kind reflect.Kind, format pdk.WireType, ref *typelessRefer
 					if v.Kind() != reflect.Bool {
 						return nil, unexpectedKind(kind, v)
 					}
-					if v.Bool() {
-						return append(out, 1), nil
-					}
-					return append(out, 0), nil
+					return pdk.AppendBool(out, v.Bool()), nil
 				},
 				decode: func(data []byte, _ any, _ int) (any, []byte, error) {
-					bits, rest, err := readUvarint(data)
+					bits, rest, err := pdk.ReadUvarint(data)
 					return bits != 0, rest, err
 				},
 			}
@@ -529,7 +495,7 @@ func newTypelessValue(kind reflect.Kind, format pdk.WireType, ref *typelessRefer
 		}
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		{
-			return newTypelessUnsigned(kind, encodedType(numberFormat(format)))
+			return newTypelessUnsigned(kind, numberFormat(format).Encoded())
 		}
 	case reflect.Float32:
 		{
@@ -540,10 +506,10 @@ func newTypelessValue(kind reflect.Kind, format pdk.WireType, ref *typelessRefer
 					if !v.IsValid() || !v.CanFloat() {
 						return nil, unexpectedKind(kind, v)
 					}
-					return appendFloat32(out, float32(v.Float())), nil
+					return pdk.AppendFloat32(out, float32(v.Float())), nil
 				},
 				decode: func(data []byte, _ any, _ int) (any, []byte, error) {
-					f, rest, err := readFloat32(data)
+					f, rest, err := pdk.ReadFloat32(data)
 					return f, rest, err
 				},
 			}
@@ -557,10 +523,10 @@ func newTypelessValue(kind reflect.Kind, format pdk.WireType, ref *typelessRefer
 					if !v.IsValid() || !v.CanFloat() {
 						return nil, unexpectedKind(kind, v)
 					}
-					return appendFloat64(out, v.Float()), nil
+					return pdk.AppendFloat64(out, v.Float()), nil
 				},
 				decode: func(data []byte, _ any, _ int) (any, []byte, error) {
-					f, rest, err := readFloat64(data)
+					f, rest, err := pdk.ReadFloat64(data)
 					return f, rest, err
 				},
 			}
@@ -575,10 +541,10 @@ func newTypelessValue(kind reflect.Kind, format pdk.WireType, ref *typelessRefer
 						return nil, unexpectedKind(kind, v)
 					}
 					s := v.String()
-					return append(binary.AppendUvarint(out, uint64(len(s))), s...), nil
+					return pdk.AppendBytes(out, s), nil
 				},
 				decode: func(data []byte, _ any, _ int) (any, []byte, error) {
-					content, rest, err := readBytes(data)
+					content, rest, err := pdk.ReadBytes(data)
 					return string(content), rest, err
 				},
 			}
@@ -592,10 +558,10 @@ func newTypelessValue(kind reflect.Kind, format pdk.WireType, ref *typelessRefer
 					if v.Kind() != reflect.Slice || v.Type().Elem().Kind() != reflect.Uint8 {
 						return nil, unexpectedKind(kind, v)
 					}
-					return append(binary.AppendUvarint(out, uint64(v.Len())), v.Bytes()...), nil
+					return pdk.AppendBytes(out, v.Bytes()), nil
 				},
 				decode: func(data []byte, _ any, _ int) (any, []byte, error) {
-					content, rest, err := readBytes(data)
+					content, rest, err := pdk.ReadBytes(data)
 					return content, rest, err
 				},
 			}
@@ -615,7 +581,7 @@ func newTypelessValue(kind reflect.Kind, format pdk.WireType, ref *typelessRefer
 
 // newTypelessSigned returns the functions for a signed integer.
 func newTypelessSigned(kind reflect.Kind, format pdk.WireType) typelessValue {
-	wireType, shift := encodedType(format), unusedBits(kind)
+	wireType, shift := format.Encoded(), unusedBits(kind)
 	lowest, largest := int64(math.MinInt64)>>shift, int64(math.MaxInt64)>>shift
 	if wireType == pdk.WireTypeI32 && shift == 0 {
 		// The Go type can be larger than the field, which can also be unsigned.
@@ -632,27 +598,27 @@ func newTypelessSigned(kind reflect.Kind, format pdk.WireType) typelessValue {
 			if n < lowest || n > largest {
 				return nil, fmt.Errorf("%d does not fit in %s", n, kind)
 			}
-			return appendNumber(out, wireType, fromSigned(format, n)), nil
+			return pdk.AppendNumber(out, wireType, pdk.FromSigned(format, n)), nil
 		},
 	}
 	if shift == 0 && format == pdk.WireTypeVarint {
 		out.decode = func(data []byte, _ any, _ int) (any, []byte, error) {
-			bits, rest, err := readUvarint(data)
+			bits, rest, err := pdk.ReadUvarint(data)
 			return int64(bits), rest, err
 		}
 		return out
 	}
 	if shift == 0 {
 		out.decode = func(data []byte, _ any, _ int) (any, []byte, error) {
-			bits, rest, err := readNumber(wireType, data)
-			return toSigned(format, bits), rest, err
+			bits, rest, err := pdk.ReadNumber(wireType, data)
+			return pdk.ToSigned(format, bits), rest, err
 		}
 		return out
 	}
 	mask := signedMask(format, kind)
 	out.decode = func(data []byte, _ any, _ int) (any, []byte, error) {
-		bits, rest, err := readNumber(wireType, data)
-		return toSigned(format, bits&mask) << shift >> shift, rest, err
+		bits, rest, err := pdk.ReadNumber(wireType, data)
+		return pdk.ToSigned(format, bits&mask) << shift >> shift, rest, err
 	}
 	return out
 }
@@ -675,10 +641,10 @@ func newTypelessUnsigned(kind reflect.Kind, wireType pdk.WireType) typelessValue
 			if n > limit {
 				return nil, fmt.Errorf("%d does not fit in %s", n, kind)
 			}
-			return appendNumber(out, wireType, n), nil
+			return pdk.AppendNumber(out, wireType, n), nil
 		},
 		decode: func(data []byte, _ any, _ int) (any, []byte, error) {
-			bits, rest, err := readNumber(wireType, data)
+			bits, rest, err := pdk.ReadNumber(wireType, data)
 			return bits & largest, rest, err
 		},
 	}
@@ -701,14 +667,14 @@ func newTypelessNested(ref *typelessReference) typelessValue {
 			if out, err = m.encode(append(out, 0), fields, depth+1); err != nil {
 				return nil, err
 			}
-			return appendLength(out, start), nil
+			return pdk.AppendLength(out, start), nil
 		},
 		decode: func(data []byte, old any, depth int) (any, []byte, error) {
 			m, err := ref.message()
 			if err != nil {
 				return nil, nil, err
 			}
-			content, rest, err := readBytes(data)
+			content, rest, err := pdk.ReadBytes(data)
 			if err != nil {
 				return nil, nil, err
 			}

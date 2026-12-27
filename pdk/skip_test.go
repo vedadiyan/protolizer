@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestValueLength(t *testing.T) {
+func TestSkipValue(t *testing.T) {
 	deep := bytes.Repeat([]byte{0x0b}, maxGroupDepth+1)
 	tests := []struct {
 		name  string
@@ -32,16 +32,9 @@ func TestValueLength(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := ValueLength(tt.input, 1, tt.wire)
-			if (err != nil) != (tt.want < 0) || err == nil && got != tt.want {
-				t.Fatalf("got %d, %v, want %d", got, err, tt.want)
-			}
-			buffer := bytes.NewBuffer(tt.input)
-			if err := Skip(buffer, 1, tt.wire); (err != nil) != (tt.want < 0) {
-				t.Fatalf("Skip() = %v", err)
-			}
-			if tt.want >= 0 && buffer.Len() != len(tt.input)-tt.want {
-				t.Fatalf("%d bytes left", buffer.Len())
+			rest, err := SkipValue(tt.input, 1, tt.wire)
+			if (err != nil) != (tt.want < 0) || err == nil && len(tt.input)-len(rest) != tt.want {
+				t.Fatalf("got %x, %v, want %d", rest, err, tt.want)
 			}
 		})
 	}

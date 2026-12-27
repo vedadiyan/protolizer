@@ -1,68 +1,43 @@
 package pdk
 
 import (
-	"bytes"
-	"encoding/binary"
-	"fmt"
+	"errors"
 	"math"
-
-	aloc "github.com/vedadiyan/protolizer/memory"
 )
 
-// Float32Encode encodes a floating-point number with 4 bytes.
-func Float32Encode(value float32) *bytes.Buffer {
-	memory := aloc.Alloc(4)
-	buf := memory.AvailableBuffer()[:4]
-	bits := math.Float32bits(value)
-	binary.LittleEndian.PutUint32(buf, bits)
-	memory.Write(buf)
-	return memory
-}
+var (
+	// errFloat32 is returned if there are less than 4 bytes.
+	errFloat32 = errors.New("insufficient bytes for float32")
+	// errFloat64 is returned if there are less than 8 bytes.
+	errFloat64 = errors.New("insufficient bytes for float64")
+)
 
-// Float32InlineEncode appends a floating-point number with 4 bytes.
-func Float32InlineEncode(value float32, buffer *bytes.Buffer) {
-	buffer.Grow(4)
-	buf := buffer.AvailableBuffer()[:4]
-	bits := math.Float32bits(value)
-	binary.LittleEndian.PutUint32(buf, bits)
-	buffer.Write(buf)
-}
-
-// Float64Encode encodes a floating-point number with 8 bytes.
-func Float64Encode(value float64) *bytes.Buffer {
-	memory := aloc.Alloc(8)
-	buf := memory.AvailableBuffer()[:8]
-	bits := math.Float64bits(value)
-	binary.LittleEndian.PutUint64(buf, bits)
-	memory.Write(buf)
-	return memory
-}
-
-// Float64InlineEncode appends a floating-point number with 8 bytes.
-func Float64InlineEncode(value float64, buffer *bytes.Buffer) {
-	buffer.Grow(8)
-	buf := buffer.AvailableBuffer()[:8]
-	bits := math.Float64bits(value)
-	binary.LittleEndian.PutUint64(buf, bits)
-	buffer.Write(buf)
-}
-
-// Float32Decode reads a floating-point number with 4 bytes.
-func Float32Decode(data *bytes.Buffer) (float32, error) {
-	if data.Len() < 4 {
-		return 0, fmt.Errorf("insufficient bytes for float32")
+// ReadFloat32 reads a floating-point number with 4 bytes. It returns the number and
+// the remaining data.
+func ReadFloat32(data []byte) (float32, []byte, error) {
+	bits, rest, err := ReadFixed32(data)
+	if err != nil {
+		return 0, data, errFloat32
 	}
-	bits := binary.LittleEndian.Uint32(data.Next(4))
-	value := math.Float32frombits(bits)
-	return value, nil
+	return math.Float32frombits(bits), rest, nil
 }
 
-// Float64Decode reads a floating-point number with 8 bytes.
-func Float64Decode(data *bytes.Buffer) (float64, error) {
-	if data.Len() < 8 {
-		return 0, fmt.Errorf("insufficient bytes for float64")
+// ReadFloat64 reads a floating-point number with 8 bytes. It returns the number and
+// the remaining data.
+func ReadFloat64(data []byte) (float64, []byte, error) {
+	bits, rest, err := ReadFixed64(data)
+	if err != nil {
+		return 0, data, errFloat64
 	}
-	bits := binary.LittleEndian.Uint64(data.Next(8))
-	value := math.Float64frombits(bits)
-	return value, nil
+	return math.Float64frombits(bits), rest, nil
+}
+
+// AppendFloat32 appends a floating-point number with 4 bytes.
+func AppendFloat32(out []byte, value float32) []byte {
+	return AppendFixed32(out, math.Float32bits(value))
+}
+
+// AppendFloat64 appends a floating-point number with 8 bytes.
+func AppendFloat64(out []byte, value float64) []byte {
+	return AppendFixed64(out, math.Float64bits(value))
 }

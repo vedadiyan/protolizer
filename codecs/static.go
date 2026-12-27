@@ -1,25 +1,23 @@
 package codecs
 
 import (
-	"bytes"
-	"fmt"
 	"reflect"
-	"sync"
 
-	aloc "github.com/vedadiyan/protolizer/memory"
 	"github.com/vedadiyan/protolizer/metadata"
 	"github.com/vedadiyan/protolizer/pdk"
-	"github.com/vedadiyan/protolizer/util"
 )
 
 type (
-	// Reflected is implemented by generated message types.
+	// Reflected is implemented by generated message types. The depth is the number of
+	// messages around this one. It is passed on to AppendMessage and ReadMessage.
 	Reflected interface {
-		// Encode writes the value of a field, without its tag, to the buffer.
-		Encode(*metadata.Field, *bytes.Buffer) error
-		// Decode reads the value of a field, whose tag was already read, from the
-		// buffer. It can also read further entries of a list or a map.
-		Decode(*metadata.Field, *bytes.Buffer) error
+		// Encode appends the value of a field, without its tag, to out.
+		Encode(field *metadata.Field, out []byte, depth int) ([]byte, error)
+		// Decode reads the value of a field, whose tag was already read, from the front
+		// of data, and returns the remaining data. It can also read further entries of a
+		// list or a map. For a list of numbers, data has only the numbers, and all of
+		// them are read.
+		Decode(field *metadata.Field, data []byte, depth int) ([]byte, error)
 		// Init prepares a new message, for example with default values.
 		Init()
 		// Type returns the description of the message type.
@@ -31,70 +29,25 @@ type (
 	// Static encodes and decodes types with generated code. It has no state and is
 	// safe for concurrent use.
 	Static struct{}
-	// nesting counts the large messages that are being decoded inside each other.
-	nesting struct {
-		mut    sync.Mutex
-		depths map[*bytes.Buffer]int
-	}
 )
-
-// maxFlatLength is the length up to which the nesting of a message does not have
-// to be counted. Every level takes at least two bytes, so a message of this length
-// cannot have more than maxDepth levels.
-const maxFlatLength = 2 * maxDepth
-
-// _nesting belongs to the static codec. Nested messages are decoded from the same
-// buffer as the message around them, so the buffer identifies them. The depth
-// cannot be passed on, because it would have to go through generated code.
-var _nesting = nesting{depths: make(map[*bytes.Buffer]int)}
-
-// enter adds a level. It returns errTooDeep if there are already maxDepth of them.
-func (n *nesting) enter(data *bytes.Buffer) error {
-	n.mut.Lock()
-	defer n.mut.Unlock()
-	depth := n.depths[data]
-	if depth == maxDepth {
-		return errTooDeep
-	}
-	n.depths[data] = depth + 1
-	return nil
-}
-
-// leave removes a level.
-func (n *nesting) leave(data *bytes.Buffer) {
-	n.mut.Lock()
-	defer n.mut.Unlock()
-	if n.depths[data] == 1 {
-		delete(n.depths, data)
-		return
-	}
-	n.depths[data]--
-}
-
-// _readers holds buffers for reading data that they do not own.
-var _readers = sync.Pool{
-	New: func() any {
-		return new(bytes.Buffer)
-	},
-}
 
 // Marshal encodes v. Fields with zero values are left out. A nil pointer is
 // encoded like an empty message.
 func (*Static) Marshal(v Reflected) ([]byte, error) {
-	buffer := aloc.Alloc(0)
-	defer aloc.Dealloc(buffer)
-	if err := encodeFields(v, buffer); err != nil {
-		return nil, err
-	}
-
-	return bytes.Clone(buffer.Bytes()), nil
+	buffer := _buffers.Get().(*[]byte)
+	out, err := encodeFields(v, (*buffer)[:0], 0)
+	return release(buffer, out, err)
 }
 
-// InlineMarshal encodes v to a buffer from the memory package. Pass the buffer to
-// memory.Dealloc when it is no longer needed. The buffer is never nil.
-func (*Static) InlineMarshal(v Reflected) (*bytes.Buffer, error) {
-	buffer := aloc.Alloc(0)
-	return buffer, encodeFields(v, buffer)
+// AppendMessage appends a nested message, with its length in front, to out. The depth is
+// the one that was passed to Encode.
+func (*Static) AppendMessage(out []byte, v Reflected, depth int) ([]byte, error) {
+	start := len(out)
+	out, err := encodeFields(v, append(out, 0), depth+1)
+	if err != nil {
+		return nil, err
+	}
+	return pdk.AppendLength(out, start), nil
 }
 
 // Unmarshal decodes data to v. The previous content of the fields is replaced:
@@ -125,90 +78,76 @@ func (*Static) Unmarshal(data []byte, v Reflected) error {
 	}
 	v.Init()
 
-	buffer := _readers.Get().(*bytes.Buffer)
-	*buffer = *bytes.NewBuffer(data[:len(data):len(data)])
-	err := decodeBuffer(v, &typ, buffer)
-	*buffer = bytes.Buffer{}
-	_readers.Put(buffer)
-
+	err := decodeFields(v, &typ, data[:len(data):len(data)], 0)
 	if err == nil && used {
 		removeEmptyLists(val.Elem(), &typ)
 	}
 	return err
 }
 
-// UnmarshalFromBuffer decodes a nested message, which starts with its length, to
-// v. Fields that are not in the message keep their values. Bytes in v share the
-// memory of data. Messages that are nested too deeply lead to an error.
-func (*Static) UnmarshalFromBuffer(v Reflected, data *bytes.Buffer) error {
-	typ := v.Type()
-	l, err := pdk.UvarintDecode(data)
+// ReadMessage decodes the nested message at the front of data, which has its length in
+// front, to v. It returns the remaining data. Fields that are not in the message keep
+// their values. Bytes in v share the memory of data. The depth is the one that was passed
+// to Decode.
+func (*Static) ReadMessage(data []byte, v Reflected, depth int) ([]byte, error) {
+	message, rest, err := pdk.ReadBytes(data)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if l > uint64(data.Len()) {
-		return errTruncated
-	}
-	// The buffer is limited to the message while it is decoded, so that its lists
-	// cannot continue in the message around it.
-	message := data.Next(int(l))
-	if l > maxFlatLength && typ.IsRecursive() {
-		if err := _nesting.enter(data); err != nil {
-			return err
-		}
-		defer _nesting.leave(data)
-	}
-	rest := *data
-	*data = *bytes.NewBuffer(message[:len(message):len(message)])
-	err = decodeBuffer(v, &typ, data)
-	*data = rest
-	return err
+	typ := v.Type()
+	return rest, decodeFields(v, &typ, message, depth+1)
 }
 
-// encodeFields appends the fields of v to a buffer.
-func encodeFields(v Reflected, buffer *bytes.Buffer) error {
+// encodeFields appends the fields of v to out.
+func encodeFields(v Reflected, out []byte, depth int) ([]byte, error) {
+	if depth > maxDepth {
+		return nil, errTooDeep
+	}
 	if val := reflect.ValueOf(v); !val.IsValid() || val.Kind() == reflect.Pointer && val.IsNil() {
-		return nil
+		return out, nil
 	}
 	typ := v.Type()
 	for _, field := range typ.Fields {
 		if v.IsZero(field) {
 			continue
 		}
-		start := buffer.Len()
-		if len(field.Tag) == 1 {
-			buffer.WriteByte(field.Tag[0])
-		} else {
-			util.IgnoreReturn(buffer.Write(field.Tag))
+		start := len(out)
+		var err error
+		if out, err = v.Encode(field, append(out, field.Tag...), depth); err != nil {
+			return nil, err
 		}
-		if err := v.Encode(field, buffer); err != nil {
-			return err
-		}
-		if buffer.Len() == start+len(field.Tag) {
+		if len(out) == start+len(field.Tag) {
 			// An empty list or map has no entries, so it must not have a tag.
-			buffer.Truncate(start)
+			out = out[:start]
 		}
 	}
-	return nil
+	return out, nil
 }
 
 // resetFields sets the fields of a message to zero before decoding. Lists keep their
-// memory, because generated code appends to them. It returns whether lists were
-// reset.
+// memory, because generated code appends to them. It returns false if the message was new,
+// so that there was nothing to do.
 func resetFields(val reflect.Value, typ *metadata.Type) bool {
-	if val.IsZero() {
+	lists, others := typ.Indexes()
+	if areZero(val, others) && areZero(val, lists) {
 		return false
 	}
-	for _, f := range typ.Fields {
-		field := val.Field(f.FieldIndex[0])
-		if !field.CanSet() {
-			continue
+	for _, i := range lists {
+		val.Field(i).SetLen(0)
+	}
+	for _, i := range others {
+		val.Field(i).SetZero()
+	}
+	return true
+}
+
+// areZero returns whether the fields with the given indexes are zero. This is faster than
+// IsZero for the whole struct, which reads the names of its fields.
+func areZero(val reflect.Value, indexes []int) bool {
+	for _, i := range indexes {
+		if !val.Field(i).IsZero() {
+			return false
 		}
-		if f.Kind == reflect.Slice && !f.IsPointer && f.Index != reflect.Uint8 && field.Len() != 0 {
-			field.SetLen(0)
-			continue
-		}
-		field.SetZero()
 	}
 	return true
 }
@@ -216,80 +155,54 @@ func resetFields(val reflect.Value, typ *metadata.Type) bool {
 // removeEmptyLists sets lists without items to nil, as they would be in a new
 // message.
 func removeEmptyLists(val reflect.Value, typ *metadata.Type) {
-	for _, f := range typ.Fields {
-		if f.Kind != reflect.Slice || f.IsPointer || f.Index == reflect.Uint8 {
-			continue
-		}
-		if field := val.Field(f.FieldIndex[0]); field.CanSet() && field.Len() == 0 {
-			field.SetZero()
+	lists, _ := typ.Indexes()
+	for _, i := range lists {
+		if list := val.Field(i); list.Len() == 0 {
+			list.SetZero()
 		}
 	}
 }
 
-// decodeBuffer reads fields to v until the buffer is empty.
-func decodeBuffer(v Reflected, typ *metadata.Type, buffer *bytes.Buffer) error {
-	next := 0
-	for buffer.Len() != 0 {
-		var number int32
-		var wireType pdk.WireType
-		var err error
-		if b := buffer.Bytes()[0]; b >= 8 && b < 0x80 {
-			number, wireType = int32(b>>3), pdk.WireType(b&7)
-			buffer.Next(1)
-		} else if number, wireType, err = pdk.TagDecode(buffer); err != nil {
-			return err
-		}
-
-		// Fields are usually in order, so the search can start with the next one.
-		var field *metadata.Field
-		if next < len(typ.Fields) && typ.Fields[next].Tags.Protobuf.FieldNum == int(number) {
-			field = typ.Fields[next]
-			next++
-		} else {
-			field = typ.FieldsIndexer[int(number)]
-		}
-
-		switch {
-		case field == nil:
-			{
-				err = pdk.Skip(buffer, number, wireType)
-			}
-		case len(field.Tag) == 0 || pdk.WireType(field.Tag[0]&7) == wireType:
-			{
-				err = v.Decode(field, buffer)
-			}
-		case field.Kind == reflect.Slice && field.Tags.Protobuf.WireType != pdk.WireTypeLen:
-			{
-				err = decodeUnpacked(v, field, buffer, number, wireType)
-			}
-		default:
-			{
-				err = pdk.Skip(buffer, number, wireType)
-			}
-		}
+// decodeFields reads all fields in data to v.
+func decodeFields(v Reflected, typ *metadata.Type, data []byte, depth int) error {
+	if depth > maxDepth {
+		return errTooDeep
+	}
+	layout, next := typ.Layout(), 0
+	for len(data) != 0 {
+		i, wireType, rest, err := layout.Find(data, next)
 		if err != nil {
 			return err
 		}
+		if i < 0 {
+			data = rest
+			continue
+		}
+		next = i + 1
+		if data, err = decodeField(v, typ.Fields[i], layout.Form(i), rest, wireType, depth); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// decodeUnpacked reads an item of a list of numbers that is not packed. Generated
-// code expects a packed list, so it is given one with a single item.
-func decodeUnpacked(v Reflected, field *metadata.Field, buffer *bytes.Buffer, number int32, wireType pdk.WireType) error {
-	n, err := pdk.ValueLength(buffer.Bytes(), number, wireType)
+// decodeField reads the value of a field and returns the remaining data. Generated code
+// gets only the numbers of a list of numbers, whether they are packed or not.
+func decodeField(v Reflected, field *metadata.Field, form *metadata.Form, data []byte, wireType pdk.WireType, depth int) ([]byte, error) {
+	if !form.Packable {
+		return v.Decode(field, data, depth)
+	}
+	var values, rest []byte
+	var err error
+	if wireType == pdk.WireTypeLen {
+		values, rest, err = pdk.ReadBytes(data)
+	} else {
+		_, rest, err = pdk.ReadNumber(wireType, data)
+		values = data[:len(data)-len(rest)]
+	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	item := buffer.Next(n)
-	if wireType != encodedType(field.Tags.Protobuf.WireType) {
-		return nil
-	}
-	packed := aloc.Alloc(0)
-	defer aloc.Dealloc(packed)
-	pdk.BytesInlineEncode(item, packed)
-	if err := v.Decode(field, packed); err != nil {
-		return fmt.Errorf("invalid item in field %s: %w", field.Name, err)
-	}
-	return nil
+	_, err = v.Decode(field, values, depth)
+	return rest, err
 }

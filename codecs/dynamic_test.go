@@ -512,20 +512,10 @@ func TestDynamicUnknownField(t *testing.T) {
 	d := NewDynamic()
 	d.Register(reflect.TypeFor[dynamicTestSimplePerson]())
 
-	var data bytes.Buffer
-
-	tag, err := pdk.TagEncode(99, pdk.WireTypeVarint)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	data.Write(tag.Bytes())
-
-	value := pdk.UvarintEncode(123)
-	data.Write(value.Bytes())
+	data := pdk.AppendUvarint(pdk.AppendTag(nil, 99, pdk.WireTypeVarint), 123)
 
 	var out dynamicTestSimplePerson
-	if err := d.Unmarshal(data.Bytes(), &out); err != nil {
+	if err := d.Unmarshal(data, &out); err != nil {
 		t.Fatalf("unknown field was not skipped: %v", err)
 	}
 }

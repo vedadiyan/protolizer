@@ -1,83 +1,76 @@
 package pdk
 
 import (
-	"bytes"
-	"fmt"
-
-	aloc "github.com/vedadiyan/protolizer/memory"
+	"encoding/binary"
+	"errors"
+	"math"
 )
 
-// BytesEncode encodes bytes with their length in front.
-func BytesEncode(value []byte) *bytes.Buffer {
-	memory := aloc.Alloc(0)
-	uvarint(uint64(len(value)), memory)
-	memory.Write(value)
-	return memory
-}
+var (
+	// errLength is returned if a value is longer than the data.
+	errLength = errors.New("insufficient bytes for length-prefixed data")
+	// errNegative is returned for a length that is negative as a signed integer.
+	errNegative = errors.New("negative length")
+)
 
-// BytesInlineEncode appends bytes with their length in front.
-func BytesInlineEncode(value []byte, dest *bytes.Buffer) {
-	uvarint(uint64(len(value)), dest)
-	dest.Write(value)
-}
-
-// BufferEncode encodes the content of a buffer with its length in front, and
-// empties the buffer.
-func BufferEncode(value *bytes.Buffer) *bytes.Buffer {
-	memory := aloc.Alloc(0)
-	uvarint(uint64(value.Len()), memory)
-	value.WriteTo(memory)
-	return memory
-}
-
-// BufferInlineEncode appends the content of value with its length in front, and
-// empties value.
-func BufferInlineEncode(value *bytes.Buffer, dest *bytes.Buffer) {
-	uvarint(uint64(value.Len()), dest)
-	value.WriteTo(dest)
-}
-
-// StringEncode encodes a string with its length in front.
-func StringEncode(value string) *bytes.Buffer {
-	return BytesEncode([]byte(value))
-}
-
-// StringInlineEncode appends a string with its length in front.
-func StringInlineEncode(value string, buffer *bytes.Buffer) {
-	uvarint(uint64(len(value)), buffer)
-	buffer.WriteString(value)
-}
-
-// BytesDecode reads bytes with their length in front. The result is a part of
-// the buffer and only valid until the buffer is changed or returned to the
-// pool.
-func BytesDecode(data *bytes.Buffer) ([]byte, error) {
-	if b := data.Bytes(); len(b) != 0 && b[0] < 0x80 && int(b[0]) < len(b) {
-		end := 1 + int(b[0])
-		data.Next(end)
-		return b[1:end:end], nil
+// span returns where the value at the front of data, which has its length in front,
+// starts and ends. The end is 0 if there is no such value.
+func span(data []byte) (int, int) {
+	length, n := uvarint(data)
+	if n == 0 || length > uint64(len(data)-n) {
+		return 0, 0
 	}
-	length, err := VarintDecode(data)
-	if err != nil {
-		return nil, err
-	}
-
-	if length < 0 {
-		return nil, fmt.Errorf("negative length")
-	}
-
-	if int64(data.Len()) < length {
-		return nil, fmt.Errorf("insufficient bytes for length-prefixed data")
-	}
-	value := data.Next(int(length))
-	return value[:len(value):len(value)], nil
+	return n, n + int(length)
 }
 
-// StringDecode reads a string with its length in front.
-func StringDecode(data *bytes.Buffer) (string, error) {
-	bytes, err := BytesDecode(data)
-	if err != nil {
-		return "", err
+// spanError returns the error for data at whose front span has not found a value.
+func spanError(data []byte) error {
+	length, n := uvarint(data)
+	switch {
+	case n == 0:
+		{
+			return uvarintError(data)
+		}
+	case length > math.MaxInt64:
+		{
+			return errNegative
+		}
+	default:
+		{
+			return errLength
+		}
 	}
-	return string(bytes), nil
+}
+
+// ReadBytes reads a value with its length in front. It returns the value, which is a
+// part of data, and the remaining data.
+func ReadBytes(data []byte) ([]byte, []byte, error) {
+	start, end := span(data)
+	if end == 0 {
+		return nil, data, spanError(data)
+	}
+	return data[start:end:end], data[end:], nil
+}
+
+// AppendBytes appends bytes or a string with their length in front.
+func AppendBytes[T []byte | string](out []byte, value T) []byte {
+	return append(AppendUvarint(out, uint64(len(value))), value...)
+}
+
+// AppendLength inserts the length of everything in out after index start+1 at
+// index start, where one byte was reserved for it.
+func AppendLength(out []byte, start int) []byte {
+	length := len(out) - start - 1
+	// The reserved byte holds 7 bits, and every further one 7 more.
+	missing := 0
+	for rest := length >> 7; rest != 0; rest >>= 7 {
+		missing++
+	}
+	if missing != 0 {
+		var space [binary.MaxVarintLen64]byte
+		out = append(out, space[:missing]...)
+		copy(out[start+1+missing:], out[start+1:])
+	}
+	AppendUvarint(out[:start], uint64(length))
+	return out
 }

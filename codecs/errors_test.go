@@ -2,13 +2,13 @@ package codecs
 
 import (
 	"bytes"
+	"errors"
 	"math"
 	"reflect"
 	"testing"
 
 	"github.com/vedadiyan/protolizer/metadata"
 	"github.com/vedadiyan/protolizer/pdk"
-	"google.golang.org/protobuf/encoding/protowire"
 )
 
 type (
@@ -221,7 +221,7 @@ func TestStaticErrors(t *testing.T) {
 		}
 	}
 	for name, data := range map[string][]byte{
-		"list with another number": protowire.AppendFixed32(protowire.AppendTag(nil, 2, protowire.Fixed32Type), 1),
+		"list with another number": pdk.AppendFixed32(pdk.AppendTag(nil, 2, pdk.WireTypeI32), 1),
 		"number in place of bytes": wireVarint(nil, 1, 1),
 	} {
 		out := new(wireStatic)
@@ -230,14 +230,14 @@ func TestStaticErrors(t *testing.T) {
 		}
 	}
 	for name, data := range map[string][]byte{"no length": nil, "short": {5, 1}} {
-		if err := s.UnmarshalFromBuffer(new(wireStatic), bytes.NewBuffer(data)); err == nil {
+		if _, err := s.ReadMessage(data, new(wireStatic), 0); err == nil {
 			t.Errorf("nested, %s: expected an error", name)
 		}
 	}
-	buffer := bytes.NewBuffer(append([]byte{4, 0x0a, 2, 'o', 'k'}, "rest"...))
+	data := append([]byte{4, 0x0a, 2, 'o', 'k'}, "rest"...)
 	out := new(wireStatic)
-	if err := s.UnmarshalFromBuffer(out, buffer); err != nil || string(out.Data) != "ok" || buffer.String() != "rest" {
-		t.Errorf("nested: got %+v, %v, %q left", out, err, buffer)
+	if rest, err := s.ReadMessage(data, out, 0); err != nil || string(out.Data) != "ok" || string(rest) != "rest" {
+		t.Errorf("nested: got %+v, %v, %q left", out, err, rest)
 	}
 }
 
@@ -258,23 +258,20 @@ func (x *deepStatic) IsZero(f *metadata.Field) bool {
 	return len(x.Data) == 0
 }
 
-func (x *deepStatic) Encode(f *metadata.Field, buffer *bytes.Buffer) error {
+func (x *deepStatic) Encode(f *metadata.Field, out []byte, depth int) ([]byte, error) {
 	if f.Tags.Protobuf.FieldNum == 2 {
-		pdk.BytesInlineEncode(x.Data, buffer)
-		return nil
+		return pdk.AppendBytes(out, x.Data), nil
 	}
-	data, err := new(Static).InlineMarshal(x.Next)
-	pdk.BufferInlineEncode(data, buffer)
-	return err
+	return new(Static).AppendMessage(out, x.Next, depth)
 }
 
-func (x *deepStatic) Decode(f *metadata.Field, buffer *bytes.Buffer) (err error) {
+func (x *deepStatic) Decode(f *metadata.Field, data []byte, depth int) (rest []byte, err error) {
 	if f.Tags.Protobuf.FieldNum == 2 {
-		x.Data, err = pdk.BytesDecode(buffer)
-		return err
+		x.Data, rest, err = pdk.ReadBytes(data)
+		return rest, err
 	}
 	x.Next = new(deepStatic)
-	return new(Static).UnmarshalFromBuffer(x.Next, buffer)
+	return new(Static).ReadMessage(data, x.Next, depth)
 }
 
 // nested returns a message with the given number of messages in each other.
@@ -284,7 +281,7 @@ func nested(levels int, content []byte) []byte {
 	headers := make([][]byte, levels)
 	size := length
 	for i := range headers {
-		headers[i] = protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.BytesType), uint64(length))
+		headers[i] = pdk.AppendUvarint(pdk.AppendTag(nil, 1, pdk.WireTypeLen), uint64(length))
 		length += len(headers[i])
 		size += len(headers[i])
 	}
@@ -297,11 +294,8 @@ func nested(levels int, content []byte) []byte {
 
 func TestStaticNesting(t *testing.T) {
 	metadata.RegisterTypeFor[deepStatic]()
-	if !metadata.CaptureTypeFor[deepStatic]().IsRecursive() || metadata.CaptureTypeFor[wireStatic]().IsRecursive() {
-		t.Fatal("IsRecursive() is wrong")
-	}
 	s := new(Static)
-	large := wireBytes(nil, 2, make([]byte, 3*maxFlatLength))
+	large := wireBytes(nil, 2, make([]byte, 40000))
 	tests := []struct {
 		name    string
 		data    []byte
@@ -323,9 +317,11 @@ func TestStaticNesting(t *testing.T) {
 			}
 		})
 	}
-	t.Cleanup(func() {
-		if n := len(_nesting.depths); n != 0 {
-			t.Errorf("%d buffers are still counted", n)
-		}
-	})
+
+	// A message that contains itself cannot be encoded.
+	cycle := new(deepStatic)
+	cycle.Next = cycle
+	if _, err := s.Marshal(cycle); !errors.Is(err, errTooDeep) {
+		t.Errorf("got %v", err)
+	}
 }
