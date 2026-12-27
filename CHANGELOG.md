@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 - 2026-12-28
 
 ### Changed
 
-- **Breaking:** generated code works with `[]byte` instead of `*bytes.Buffer`. Generate it again with Protov 1.1.0 or later.
+- **Breaking:** generated code works with `[]byte` instead of `*bytes.Buffer`. Generate it again with Protov 1.3.0 or later.
 - **Breaking:** `pdk` has one function for each operation: those that start with `Append` encode, and those that start with `Read` decode. All codecs and generated code use them.
 - `Static.AppendMessage` and `Static.ReadMessage` replace `InlineMarshal` and `UnmarshalFromBuffer`.
 - The static codec needs up to 40% less time to encode, with the same allocations.
@@ -17,6 +17,7 @@
 
 ### Removed
 
+- The benchmark of Google's library. The module has no dependencies any more.
 - The package `memory`, all functions for `bytes.Buffer`, `metadata.Type.IsRecursive`, `util.IgnoreReturn`, and the wire types in `metadata`, which are in `pdk`.
 
 ## 1.2.0 - 2026-12-27

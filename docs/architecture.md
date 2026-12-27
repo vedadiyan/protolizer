@@ -7,7 +7,7 @@
 | `metadata` | Descriptions of message types, created from struct tags, and their registry |
 | `pdk` | Encoding and decoding of single values. It is the only place with the wire format, and all codecs and generated code use it |
 | `util` | Helpers for reflection |
-| `benchmarks` | Benchmarks of the codecs and of Google's library |
+| `benchmarks` | Benchmarks of the codecs |
 
 ## Registration
 
